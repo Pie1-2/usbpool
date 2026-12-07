@@ -2,17 +2,22 @@
 
 ## 1.0.0 — 2026-12-07
 
-First public release. This rewrites the single-pool "usbpool-gui" prototype as a general tool.
+First public release.
 
-- **Pool types:** btrfs (single, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, experimental RAID5/6) and mdadm
-  (RAID1/5/6/10 with ext4 or xfs).
-- **Drives:** any USB drive (sticks, SSDs, hard drives). Internal disks are never offered. Drives can be
-  protected by serial.
-- **Drive identity:** drives are identified by their filesystem member UUID, which is robust against
-  duplicate or missing serial numbers.
-- **Create wizard:** layout diagrams, capacity estimates, a per-drive erase confirmation and a typed final
-  confirmation.
-- **Help:** glossary, ⓘ info buttons and tooltips throughout.
-- **USB hints:** link speed, shared buses, hubs and UAS problems. Eject. Anonymized diagnostics.
-- **Install:** distro-neutral install.sh/uninstall.sh with an optional PySide6 virtualenv.
-- **Upgrading from usbpool-gui:** settings, drive names and `.usbpool.json` are migrated automatically.
+Combine USB sticks, external SSDs and external hard drives into one redundant drive on Linux, and keep an eye
+on its health.
+
+### Highlights
+- **Two pool types:** btrfs (single, RAID0, RAID1, RAID1C3, RAID1C4, RAID10; RAID5/6 marked experimental)
+  and mdadm (RAID1/5/6/10 with ext4 or xfs).
+- **Any USB drive:** sticks, SSDs and hard drives. Internal disks are never offered, and you can protect
+  drives (e.g. a backup disk) so they are never shown.
+- **Create wizard:** diagrams of how data and parity are spread, capacity estimates, and a separate erase
+  confirmation for every drive that holds data.
+- **Health at a glance:** error counters, scrub/check results, kernel events, and hints such as "USB 3 drive
+  running at USB 2 speed" or "drives share one USB 2.0 bus".
+- **Explanations everywhere:** ⓘ buttons and tooltips on every term, plus a glossary.
+- **Maintenance:** add or replace drives, rebalance or reshape, mount at boot, show the pool as one drive in
+  file managers, and eject safely.
+
+> Redundancy is not a backup. Keep backups of anything important.
