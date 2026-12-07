@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# End-to-end test of the root helpers on loop devices (no real drives are touched).
+#   sudo tests/integration/loop_test.sh [btrfs] [mdadm]
+# Uses a private settings file with ALLOW_LOOP=yes (honoured only when run as root without pkexec),
+# never edits /etc/fstab, and cleans up after itself.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || exec sudo -E "$0" "$@"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ADMIN="$ROOT/helpers/usbpool-admin"
+STATUS="$ROOT/helpers/usbpool-status"
+WORK=$(mktemp -d /var/tmp/usbpool-test.XXXXXX)
+export USBPOOL_CONF="$WORK/usbpool.conf"
+printf 'ALLOW_LOOP=yes\nMOUNT_OPTS_BTRFS=noatime\nMOUNT_OPTS=noatime\n' > "$USBPOOL_CONF"
+SUITES=" ${*:-btrfs mdadm} "
+
+log()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+fail() { printf '\033[31mFAIL: %s\033[0m\n' "$*"; exit 1; }
+# Loop devices are found again by their backing file, so cleanup also works after a crash or Ctrl-C.
+loopdev() {
+  local img="$WORK/img$1"; truncate -s 1200M "$img"
+  losetup -f --show "$img"
+}
+test_loops() { losetup -l -n -O NAME,BACK-FILE | awk '$2 ~ "^/var/tmp/usbpool-test\\." {print $1}'; }
+
+clean_test_state() {     # best effort: nothing in here may abort the script
+  local m d h
+  for m in $(findmnt -rn -o TARGET | grep -E '^/mnt/t_(btrfs|md)' || true); do umount "$m" || true; done
+  for d in $(test_loops); do                      # stop arrays built on test loops
+    for h in /sys/block/"${d#/dev/}"/holders/md*; do
+      if [[ -e $h ]]; then mdadm --stop "/dev/${h##*/}" || true; fi
+    done
+  done
+  for d in $(test_loops); do
+    mdadm --zero-superblock --force "$d" >/dev/null 2>&1 || true
+    wipefs -a -q "$d" >/dev/null 2>&1 || true
+    losetup -d "$d" || true
+  done
+  btrfs device scan --forget >/dev/null 2>&1 || true
+  rmdir /mnt/t_btrfs /mnt/t_md 2>/dev/null || true
+}
+admin()  { echo "\$ usbpool-admin $*"; "$ADMIN" "$@" 2>&1 | tee "$WORK/last.out"; return "${PIPESTATUS[0]}"; }
+status() { "$STATUS" pool "$1"; }
+field()  { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {'d': d}))" "$1"; }
+pool_id() { sed -n 's/^POOL_ID=//p' "$WORK/last.out"; }
+mnt_of()  { status "$1" | field 'd["mounted_at"]'; }
+
+cleanup() {
+  local rc=$?
+  set +e
+  clean_test_state
+  rm -rf "$WORK"
+  if [[ $rc -eq 0 ]]; then
+    printf '\n\033[32mAll integration tests passed.\033[0m\n'
+  else
+    printf '\n\033[31mIntegration tests FAILED (exit %s). See the output above.\033[0m\n' "$rc"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+if [[ -n $(test_loops) ]]; then
+  log "Removing leftovers of an earlier test run"
+  clean_test_state
+  udevadm settle || true
+  [[ -z $(test_loops) ]] || fail "could not remove old test loop devices: $(test_loops | tr '\n' ' ')"
+fi
+
+wait_idle_md() { mdadm --wait "$1" >/dev/null 2>&1 || true; }
+
+# ---------------------------------------------------------------------------------------------- btrfs
+if [[ $SUITES == *" btrfs "* ]]; then
+  log "btrfs: create RAID1 on two drives"
+  A=$(loopdev 1); B=$(loopdev 2); C=$(loopdev 3); D=$(loopdev 4)
+  admin create btrfs t_btrfs raid1 raid1 no "$A" "$B"
+  ID=$(pool_id); [[ -n $ID ]] || fail "no POOL_ID"
+  [[ $(status "$ID" | field 'len(d["devices"])') == 2 ]] || fail "expected 2 devices"
+  M=$(mnt_of "$ID"); [[ -d $M ]] || fail "not mounted"
+  head -c 50M /dev/urandom > "$M/data.bin"; SUM=$(sha256sum < "$M/data.bin"); sync
+
+  log "btrfs: refuses a drive that is already in the pool"
+  if "$ADMIN" add "$ID" "$A" 2>/dev/null; then fail "added a member twice"; fi
+
+  log "btrfs: scrub"
+  admin check-start "$ID"
+  for _ in $(seq 60); do status "$ID" | field 'd["check"]["fields"].get("Status")' | grep -q running || break; sleep 1; done
+  status "$ID" | field 'd["check"]["fields"].get("Error summary")' | grep -q "no errors" || fail "scrub reported errors"
+
+  log "btrfs: add a third drive and rebalance"
+  admin add "$ID" "$C" --grow
+  [[ $(status "$ID" | field 'len(d["devices"])') == 3 ]] || fail "expected 3 devices"
+
+  log "btrfs: replace drive 2"
+  admin replace "$ID" 2 "$D"
+  for _ in $(seq 120); do btrfs replace status -1 "$M" | grep -q finished && break; sleep 1; done
+  status "$ID" | field '[x["path"] for x in d["devices"]]' | grep -q "$D" || fail "replacement not in pool"
+
+  log "btrfs: degraded mount after losing a drive"
+  admin umount "$ID"
+  wipefs -a -q "$C" ; btrfs device scan --forget
+  admin mount-degraded "$ID"
+  M=$(mnt_of "$ID"); [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
+  [[ $(status "$ID" | field 'd["some_missing"]') == True ]] || fail "missing drive not reported"
+  admin remove-missing "$ID"
+
+  log "btrfs: file-manager rule"
+  SUB=$(status "$ID" | field 'd["devices"][0]["sub"]')
+  admin merge "$ID" "$SUB"
+  grep -q "$SUB" "/etc/udev/rules.d/90-usbpool-$ID.rules" || fail "no udev rule"
+  admin unmerge "$ID"
+
+  log "btrfs: destroy (wrong name is refused)"
+  if "$ADMIN" destroy "$ID" wrongname 2>/dev/null; then fail "destroy accepted a wrong name"; fi
+  admin destroy "$ID" t_btrfs
+  if btrfs filesystem show "$ID" >/dev/null 2>&1; then fail "pool still exists"; fi
+fi
+
+# ---------------------------------------------------------------------------------------------- mdadm
+if [[ $SUITES == *" mdadm "* ]]; then
+  command -v mdadm >/dev/null || { echo "mdadm not installed; skipping"; exit 0; }
+  log "mdadm: create RAID5 with ext4 on three drives"
+  E=$(loopdev 5); F=$(loopdev 6); G=$(loopdev 7); H=$(loopdev 8); I=$(loopdev 9)
+  admin create mdadm t_md raid5 ext4 no "$E" "$F" "$G"
+  ID=$(pool_id); [[ -n $ID ]] || fail "no POOL_ID"
+  MD=$(status "$ID" | field 'd["md_dev"]')
+  wait_idle_md "$MD"
+  M=$(mnt_of "$ID"); [[ -d $M ]] || fail "not mounted"
+  head -c 50M /dev/urandom > "$M/data.bin"; SUM=$(sha256sum < "$M/data.bin"); sync
+
+  log "mdadm: check"
+  admin check-start "$ID"; wait_idle_md "$MD"
+  [[ $(cat "/sys/block/$(basename "$(realpath "$MD")")/md/mismatch_cnt") == 0 ]] || fail "mismatches after check"
+
+  log "mdadm: fail a drive and replace it"
+  mdadm "$MD" --fail "$F" >/dev/null
+  admin replace "$ID" "$F" "$H"
+  wait_idle_md "$MD"
+  [[ $(status "$ID" | field 'd["some_missing"]') == False ]] || fail "still degraded after replace"
+
+  log "mdadm: stop and assemble again"
+  admin umount "$ID"
+  if [[ -e $MD ]]; then fail "array still running after unmount"; fi
+  admin mount "$ID"
+  M=$(mnt_of "$ID"); [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
+
+  log "mdadm: grow onto a fourth drive"
+  admin add "$ID" "$I" --grow
+  MD=$(status "$ID" | field 'd["md_dev"]'); wait_idle_md "$MD"
+  admin grow-fs "$ID"
+  [[ $(status "$ID" | field 'd["total_devices"]') == 4 ]] || fail "array did not grow"
+
+  log "mdadm: destroy"
+  admin destroy "$ID" t_md
+  if mdadm --examine "$E" >/dev/null 2>&1; then fail "superblock still present"; fi
+fi

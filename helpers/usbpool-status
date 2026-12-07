@@ -1,0 +1,45 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read-only status for usbpool pools, printed as JSON.
+
+Installed root-owned and run by the usbpool GUI through pkexec (no password).
+Only commands that read state are used.
+
+  usbpool-status scan          every btrfs/mdadm pool, flagged whether it is made of USB drives
+  usbpool-status pool ID       details for one pool
+"""
+import json
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from usbpool_root import pools  # noqa: E402
+from usbpool_root.common import Abort, load_conf  # noqa: E402
+
+
+def main():
+    try:
+        conf = load_conf()
+        args = sys.argv[1:]
+        if args == ["scan"]:
+            json.dump({"pools": pools.scan(conf)}, sys.stdout)
+        elif len(args) == 2 and args[0] == "pool":
+            try:
+                mod, pool = pools.find(args[1], conf, require_usb=False)
+            except Abort as e:
+                json.dump({"id": args[1], "found": False, "error": str(e)}, sys.stdout)
+                return
+            pool["usb_problem"] = pools.pool_problem(pool, conf)
+            pool.update(mod.status(pool))
+            pool["found"] = True
+            json.dump(pool, sys.stdout)
+        else:
+            raise Abort("usage: usbpool-status scan | pool ID")
+    except Abort as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

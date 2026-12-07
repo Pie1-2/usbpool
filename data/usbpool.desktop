@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=USB Pool
+GenericName=USB drive pool manager
+Comment=Combine USB sticks, SSDs and hard drives into one redundant drive (btrfs or mdadm)
+Exec=usbpool
+Icon=usbpool
+Terminal=false
+Categories=System;Utility;Monitor;
+Keywords=btrfs;mdadm;raid;usb;storage;pool;mirror;

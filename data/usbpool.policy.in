@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<policyconfig>
+  <vendor>usbpool</vendor>
+  <vendor_url>@REPO_URL@</vendor_url>
+  <icon_name>drive-multidisk</icon_name>
+
+  <!-- Read-only status: no password for the user sitting at the machine. -->
+  <action id="@APP_ID@.status">
+    <description>Read the status of USB drive pools</description>
+    <message>Authentication is required to read the status of USB drive pools</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@HELPER_DIR@/usbpool-status</annotate>
+  </action>
+
+  <!-- Changes (mount, create, add/replace drives, scrub...): admin password, remembered briefly. -->
+  <action id="@APP_ID@.admin">
+    <description>Manage USB drive pools</description>
+    <message>Authentication is required to manage USB drive pools</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@HELPER_DIR@/usbpool-admin</annotate>
+  </action>
+</policyconfig>

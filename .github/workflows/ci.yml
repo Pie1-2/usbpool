@@ -1,0 +1,22 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install ruff PySide6
+      - run: ruff check --select F,E9,B --line-length 120 src helpers/usbpool_root helpers/usbpool-admin helpers/usbpool-status tests
+      - run: shellcheck -S warning install.sh uninstall.sh tests/integration/loop_test.sh
+      - run: python -m unittest discover -s tests -t . -v
+        env: {QT_QPA_PLATFORM: offscreen}
+
+  integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y btrfs-progs mdadm e2fsprogs xfsprogs
+      - run: sudo tests/integration/loop_test.sh btrfs mdadm

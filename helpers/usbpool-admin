@@ -1,0 +1,209 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Privileged actions for usbpool pools (btrfs or mdadm pools made of USB drives).
+
+Installed root-owned and run by the usbpool GUI through pkexec (admin password).
+Every argument is validated here, independently of the GUI.
+
+  create btrfs LABEL DATA_PROFILE META_PROFILE FSTAB(yes|no) DEV...
+  create mdadm LABEL LEVEL FILESYSTEM FSTAB(yes|no) DEV...
+  destroy ID LABEL
+  mount ID | mount-degraded ID | umount ID | eject ID
+  fstab-add ID | fstab-remove ID
+  merge ID [MEMBER_UUID] | unmerge ID          (show as one drive in file managers)
+  take-ownership ID
+  check-start ID | repair-start ID | check-cancel ID
+  balance ID soft DATA META | balance ID full | balance ID cancel      (btrfs)
+  reset-stats ID                                                       (btrfs)
+  grow-fs ID                                                           (mdadm)
+  add ID DEV [--grow]
+  replace ID OLD DEV          (OLD: btrfs drive slot number, or mdadm member path / 'missing')
+  remove-missing ID
+  protect KEY | unprotect KEY                  (never offer a drive, by its udev ID_SERIAL)
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from usbpool_root import btrfs, devices, fstab, mdadm, pools, udev  # noqa: E402
+from usbpool_root.common import KEY_RE, Abort, check_uuid, chown_to_user, die, load_conf, set_conf_key  # noqa: E402
+
+
+def fstab_timeout(pool):
+    """Give spinning drives time to spin up before systemd gives up on the mount."""
+    for d in pool["devices"]:
+        if d.get("path") and devices.drive_class(devices.disk_of(d["path"])) == "hdd":
+            return 30
+    return 10
+
+
+def do_fstab_add(mod, pool, conf):
+    spec, fstype = mod.fstab_spec(pool)
+    opts = conf["MOUNT_OPTS_BTRFS"] if mod is btrfs else conf["MOUNT_OPTS"]
+    fstab.add(spec, pool["mountpoint"], fstype, opts, pool["label"], fstab_timeout(pool))
+
+
+def cmd_create(args, conf):
+    if len(args) < 6:
+        die("usage: create btrfs|mdadm LABEL OPT1 OPT2 yes|no DEV...")
+    kind, label, o1, o2, want_fstab, devs = args[0], args[1], args[2], args[3], args[4], args[5:]
+    if kind not in pools.BACKENDS:
+        die("unknown pool type")
+    if want_fstab not in ("yes", "no"):
+        die("fstab flag must be yes or no")
+    if len(set(devs)) != len(devs):
+        die("a drive was listed twice")
+    for p in pools.scan(conf):
+        if p["label"] == label:
+            die(f"a pool or filesystem named '{label}' already exists; pick another name")
+    disks = [devices.check_candidate(d, conf) for d in devs]
+    for disk in disks:
+        devices.wipe(disk)
+    mod = pools.BACKENDS[kind]
+    opts = {"data": o1, "metadata": o2} if kind == "btrfs" else {"level": o1, "filesystem": o2}
+    pool_id, mnt = mod.create(conf, label, opts, disks)
+    mod2, pool = pools.find(pool_id, conf)
+    if want_fstab == "yes":
+        do_fstab_add(mod2, pool, conf)
+    print(f"POOL_ID={pool_id}")
+    print(f"POOL_MOUNTPOINT={mnt}")
+
+
+def cmd_destroy(pool_id, label, conf):
+    mod, pool = pools.find(pool_id, conf)
+    if label != pool["label"]:
+        die("the confirmation name does not match the pool's name")
+    spec = None
+    try:
+        spec, _ = mod.fstab_spec(pool)
+    except Abort:
+        pass
+    mod.destroy(conf, pool)
+    if spec:
+        fstab.remove(spec)
+    if os.path.exists(udev.rule_path(pool_id)):
+        udev.remove(pool_id)
+    if pool["some_missing"]:
+        print("Note: some drives of this pool were not connected and still carry its data.", flush=True)
+
+
+def cmd_eject(mod, pool):
+    disks = []
+    for d in pool["devices"]:
+        if d.get("path") and not d["missing"]:
+            disk = devices.disk_of(d["path"])
+            if disk and disk["path"] not in disks:
+                disks.append(disk["path"])
+    if pool["mounted_at"] or pool.get("md_dev"):
+        mod.unmount(pool)
+    for p in disks:
+        devices.power_off(p)
+    print("The drives can be unplugged now.", flush=True)
+
+
+def cmd_merge(mod, pool, member):
+    if mod is btrfs:
+        if not member:
+            die("give the member UUID of the drive to show")
+        text = btrfs.file_manager_rule(pool, member)
+    else:
+        text = mdadm.file_manager_rule(pool)
+    udev.install(pool["id"], text)
+
+
+def cmd_protect(key, add, conf):
+    if not KEY_RE.fullmatch(key):
+        die("invalid drive key")
+    keys = set(conf["PROTECTED_SET"])
+    keys = keys | {key} if add else keys - {key}
+    set_conf_key("PROTECTED", " ".join(sorted(keys)))
+    print(("Protected " if add else "Unprotected ") + key, flush=True)
+
+
+def main():
+    if os.geteuid() != 0:
+        die("must run as root (via pkexec)")
+    conf = load_conf()
+    args = sys.argv[1:]
+    if len(args) < 2:
+        die("no command given; see the usage at the top of this file")
+    cmd, rest = args[0], args[1:]
+
+    if cmd == "create":
+        cmd_create(rest, conf)
+        return
+    if cmd in ("protect", "unprotect") and len(rest) == 1:
+        cmd_protect(rest[0], cmd == "protect", conf)
+        return
+
+    pool_id = check_uuid(rest[0])
+    rest = rest[1:]
+    if cmd == "destroy" and len(rest) == 1:
+        cmd_destroy(pool_id, rest[0], conf)
+        return
+    if cmd == "unmerge" and not rest:
+        udev.remove(pool_id)     # removing our own rule file is safe even when the drives are unplugged
+        return
+    if cmd == "fstab-remove" and not rest:
+        # Works with the drives unplugged; a connected pool must still be one of ours.
+        try:
+            mod, pool = pools.find(pool_id, conf)
+            spec, _ = mod.fstab_spec(pool)
+        except Abort as e:
+            if "not found" not in str(e) and "start (mount)" not in str(e):
+                raise
+            spec = f"UUID={pool_id}"
+        fstab.remove(spec)
+        return
+
+    mod, pool = pools.find(pool_id, conf)
+    if cmd == "mount" and not rest:
+        mod.mount(conf, pool)
+    elif cmd == "mount-degraded" and not rest:
+        mod.mount(conf, pool, degraded=True)
+    elif cmd == "umount" and not rest:
+        mod.unmount(pool)
+    elif cmd == "eject" and not rest:
+        cmd_eject(mod, pool)
+    elif cmd == "fstab-add" and not rest:
+        do_fstab_add(mod, pool, conf)
+    elif cmd == "merge" and len(rest) <= 1:
+        cmd_merge(mod, pool, rest[0] if rest else None)
+    elif cmd == "take-ownership" and not rest:
+        mnt = pool["mounted_at"] or die("the pool is not mounted")
+        user = chown_to_user(mnt) or die("cannot tell which user asked")
+        print(f"{mnt} now belongs to {user.pw_name}.", flush=True)
+    elif cmd in ("check-start", "repair-start") and not rest:
+        mod.check_start(pool, repair=cmd == "repair-start")
+    elif cmd == "check-cancel" and not rest:
+        mod.check_cancel(pool)
+    elif cmd == "balance" and mod is btrfs and rest and rest[0] in ("soft", "full", "cancel"):
+        if rest[0] == "soft" and len(rest) != 3:
+            die("usage: balance ID soft DATA META")
+        btrfs.balance(pool, rest[0], *rest[1:3])
+    elif cmd == "reset-stats" and mod is btrfs and not rest:
+        btrfs.reset_stats(pool)
+    elif cmd == "grow-fs" and mod is mdadm and not rest:
+        mdadm.grow_fs(pool)
+    elif cmd == "add" and len(rest) in (1, 2) and (len(rest) == 1 or rest[1] == "--grow"):
+        disk = devices.check_candidate(rest[0], conf, pool_id=pool_id)
+        devices.wipe(disk)
+        mod.add(conf, pool, disk, grow=len(rest) == 2)
+    elif cmd == "replace" and len(rest) == 2:
+        disk = devices.check_candidate(rest[1], conf, pool_id=pool_id)
+        devices.wipe(disk)
+        mod.replace(conf, pool, rest[0], disk)
+    elif cmd == "remove-missing" and not rest:
+        mod.remove_missing(pool)
+    else:
+        die(f"unknown or malformed command: {' '.join(args)}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+        print("OK")
+    except Abort as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        sys.exit(2)
