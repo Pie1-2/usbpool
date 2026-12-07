@@ -1,5 +1,7 @@
 # USB Pool
 
+![CI](https://github.com/Pie1-2/usbpool/actions/workflows/ci.yml/badge.svg)
+
 Combine USB sticks, external SSDs and external hard drives into **one redundant drive**, and keep an eye on
 its health. This is a Linux desktop app (Qt) on top of **btrfs** or **mdadm**, the storage tools already in
 the kernel.
