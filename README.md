@@ -6,6 +6,8 @@ Combine USB sticks, external SSDs and external hard drives into **one redundant 
 its health. This is a Linux desktop app (Qt) on top of **btrfs** or **mdadm**, the storage tools already in
 the kernel.
 
+![The main window: a healthy three-stick btrfs RAID1 pool, with the map of which drives share copies](docs/screenshots/main-window.png)
+
 - **Plug and click:** a wizard to create a pool, automatic detection of existing pools, and one-click import
   of a pool made on another computer.
 - **Your choice of redundancy:**
@@ -23,6 +25,17 @@ the kernel.
   boot never hangs), show the pool as one drive in Dolphin/Nautilus, and eject safely.
 - **Explanations everywhere:** every term has an ⓘ button and a tooltip, and *Help → Glossary* has them
   all.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/create-type.png" alt="Create wizard, step 1: pool type and redundancy, with a diagram of how the copies are spread"></td>
+    <td width="50%"><img src="docs/screenshots/create-drives.png" alt="Create wizard, step 2: choosing drives; drives already in a pool cannot be picked, and drives holding data are flagged"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Creating a pool: choose the redundancy…</sub></td>
+    <td align="center"><sub>…then the drives. Drives in use can't be picked, and data is flagged in red.</sub></td>
+  </tr>
+</table>
 
 > **Redundancy is not a backup.** A pool survives a failing drive, not deleting the wrong folder, a
 > power surge that kills every drive at once, or theft. Keep backups of anything important.
