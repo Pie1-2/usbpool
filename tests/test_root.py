@@ -119,6 +119,36 @@ class Mdadm(unittest.TestCase):
         self.assertEqual((r["raid_devices"], r["role"]), (3, "Active device 0"))
 
 
+class Busy(unittest.TestCase):
+    POOL = {"fs_uuid": "aaaabbbb-0000-4cf6-ba34-000000000001", "mounted_at": "/mnt/p", "md_dev": "/dev/md127"}
+
+    def sysfs(self, value):
+        return mock.patch("builtins.open", mock.mock_open(read_data=value + "\n"))
+
+    def test_btrfs_exclusive_op_refused(self):
+        with self.sysfs("balance"), self.assertRaises(common.Abort) as e:
+            btrfs.require_idle(self.POOL)
+        self.assertIn("rebalance is still running", str(e.exception))
+
+    def test_btrfs_paused_balance_refused(self):
+        with self.sysfs("none"), mock.patch.object(btrfs, "capture", return_value=(0, "Balance on '/mnt/p' is paused", "")), \
+                self.assertRaises(common.Abort):
+            btrfs.require_idle(self.POOL)
+
+    def test_btrfs_idle(self):
+        with self.sysfs("none"), mock.patch.object(btrfs, "capture", return_value=(0, "No balance found on '/mnt/p'", "")):
+            btrfs.require_idle(self.POOL)
+
+    def test_mdadm(self):
+        for action, refused in (("idle", False), ("check", False), ("recover", True), ("reshape", True)):
+            with self.sysfs(action):
+                if refused:
+                    with self.assertRaises(common.Abort):
+                        mdadm.require_idle(self.POOL)
+                else:
+                    mdadm.require_idle(self.POOL)
+
+
 class MdadmReplace(unittest.TestCase):
     def pool(self, state):
         return {"md_dev": "/dev/md127", "devices": [

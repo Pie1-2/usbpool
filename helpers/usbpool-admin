@@ -185,16 +185,20 @@ def main():
     elif cmd == "reset-stats" and mod is btrfs and not rest:
         btrfs.reset_stats(pool)
     elif cmd == "grow-fs" and mod is mdadm and not rest:
+        mod.require_idle(pool)
         mdadm.grow_fs(pool)
     elif cmd == "add" and len(rest) in (1, 2) and (len(rest) == 1 or rest[1] == "--grow"):
+        mod.require_idle(pool)              # before erasing anything
         disk = devices.check_candidate(rest[0], conf, pool_id=pool_id)
         devices.wipe(disk)
         mod.add(conf, pool, disk, grow=len(rest) == 2)
     elif cmd == "replace" and len(rest) == 2:
+        mod.require_idle(pool)              # before erasing anything
         disk = devices.check_candidate(rest[1], conf, pool_id=pool_id)
         devices.wipe(disk)
         mod.replace(conf, pool, rest[0], disk)
     elif cmd == "remove-missing" and not rest:
+        mod.require_idle(pool)
         mod.remove_missing(pool)
     else:
         die(f"unknown or malformed command: {' '.join(args)}")

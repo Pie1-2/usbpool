@@ -164,6 +164,30 @@ def require_mounted(pool):
     return pool["mounted_at"]
 
 
+def busy(pool):
+    """The running exclusive operation (balance, replace, device add/remove...), or None."""
+    try:
+        with open(f"/sys/fs/btrfs/{pool['fs_uuid']}/exclusive_operation") as f:
+            op = f.read().strip()
+    except OSError:
+        op = "none"
+    if op not in ("none", ""):
+        return op.replace("_", " ")
+    if pool["mounted_at"]:
+        rc, out, err = capture("btrfs", "balance", "status", pool["mounted_at"])
+        if re.search(r"running|paused", out) and "No balance found" not in out:
+            return "balance"
+    return None
+
+
+def require_idle(pool):
+    """Refuse to start a second long operation; btrfs allows only one at a time."""
+    op = busy(pool)
+    if op:
+        die(f"a {'rebalance' if op.startswith('balance') else op} is still running on this pool; "
+            "wait for it to finish (or cancel it) and try again")
+
+
 def create(conf, label, opts, disks):
     check_label(label)
     data, meta = opts.get("data"), opts.get("metadata")
@@ -212,6 +236,8 @@ def check_cancel(pool):
 
 def balance(pool, mode, data=None, meta=None):
     mnt = require_mounted(pool)
+    if mode in ("soft", "full"):
+        require_idle(pool)
     if mode == "soft":
         if data not in PROFILES or meta not in METADATA_PROFILES:
             die("unsupported profile")

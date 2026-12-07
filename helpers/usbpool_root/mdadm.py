@@ -196,6 +196,23 @@ def require_running(pool):
     return pool["md_dev"]
 
 
+def require_idle(pool):
+    """Adding, replacing or reshaping must wait until a resync/rebuild/reshape has finished."""
+    md = pool.get("md_dev")
+    if not md:
+        return
+    name = os.path.basename(os.path.realpath(md))
+    try:
+        with open(f"/sys/block/{name}/md/sync_action") as f:
+            action = f.read().strip()
+    except OSError:
+        return
+    if action in ("resync", "recover", "reshape", "frozen"):
+        text = {"resync": "an initial sync/resync", "recover": "a rebuild", "reshape": "a reshape",
+                "frozen": "a paused sync"}[action]
+        die(f"{text} is still running on this pool; wait for it to finish and try again")
+
+
 def require_mounted(pool):
     if not pool["mounted_at"]:
         die("the pool is not mounted")

@@ -9,3 +9,4 @@ venv/
 /dist/
 *.png.tmp
 Screenshot_*.png
+logs_*.zip

@@ -298,7 +298,9 @@ class DriveCard(QFrame):
         self.f_ev.setText((", ".join(ev) + " (7 days)") if ev else "quiet (7 days)")
         self.b_rename.setEnabled(bool(m.get("sub") or m.get("serial")))
         live = pool["mounted"] or pool.get("md_open")
-        self.b_replace.setEnabled(bool(live and can_admin and (m.get("slot") is not None or m.get("path"))))
+        busy = pool.get("activity")
+        self.b_replace.setEnabled(bool(live and can_admin and not busy and (m.get("slot") is not None or m.get("path"))))
+        self.b_replace.setToolTip(f"Wait until this finishes: {busy[0]}" if busy else glossary.tooltip("replace"))
         card_style(self, "card", SEV_COLOR[m["health"]] if m["health"] in (BAD, WARN) else "palette(mid)")
 
 

@@ -25,7 +25,11 @@ test_loops() { losetup -l -n -O NAME,BACK-FILE | awk '$2 ~ "^/var/tmp/usbpool-te
 
 clean_test_state() {     # best effort: nothing in here may abort the script
   local m d h
-  for m in $(findmnt -rn -o TARGET | grep -E '^/mnt/t_(btrfs|md)' || true); do umount "$m" || true; done
+  for m in $(findmnt -rn -o TARGET | grep -E '^/mnt/t_(btrfs|md)' || true); do
+    btrfs balance cancel "$m" >/dev/null 2>&1 || true     # a running rebalance/replace keeps the pool busy
+    btrfs replace cancel "$m" >/dev/null 2>&1 || true
+    umount "$m" || umount -l "$m" || true
+  done
   for d in $(test_loops); do                      # stop arrays built on test loops
     for h in /sys/block/"${d#/dev/}"/holders/md*; do
       if [[ -e $h ]]; then mdadm --stop "/dev/${h##*/}" || true; fi
@@ -87,10 +91,20 @@ if [[ $SUITES == *" btrfs "* ]]; then
 
   log "btrfs: add a third drive and rebalance"
   admin add "$ID" "$C" --grow
+  if "$ADMIN" replace "$ID" 2 "$D" 2>"$WORK/busy.err"; then
+    btrfs balance status "$M" | grep -q "No balance found" || fail "replace started during a rebalance"
+  else
+    grep -q "still running" "$WORK/busy.err" || { cat "$WORK/busy.err"; fail "unexpected error while busy"; }
+    echo "(replace during the rebalance was refused, as it should be)"
+  fi
+  if ! btrfs filesystem show "$ID" | grep -q "$D"; then   # wait for the rebalance unless replace already ran
+    for _ in $(seq 300); do btrfs balance status "$M" | grep -q "No balance found" && break; sleep 1; done
+    btrfs balance status "$M" | grep -q "No balance found" || fail "rebalance did not finish in 5 minutes"
+  fi
   [[ $(status "$ID" | field 'len(d["devices"])') == 3 ]] || fail "expected 3 devices"
 
   log "btrfs: replace drive 2"
-  admin replace "$ID" 2 "$D"
+  btrfs filesystem show "$ID" | grep -q "$D" || admin replace "$ID" 2 "$D"
   for _ in $(seq 120); do btrfs replace status -1 "$M" | grep -q finished && break; sleep 1; done
   status "$ID" | field '[x["path"] for x in d["devices"]]' | grep -q "$D" || fail "replacement not in pool"
 
