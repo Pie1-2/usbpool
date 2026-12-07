@@ -80,14 +80,8 @@ elif ! /usr/bin/python3 -c 'import PySide6.QtWidgets' 2>/dev/null; then
   fi
 fi
 
-# ------------------------------------------------------------------ remove files of older versions
+# ------------------------------------------------------------------ policy installed under another APP_ID
 say "Installing to $PREFIX…"
-rm -f /usr/share/polkit-1/actions/org.local.usbpool.policy
-rm -f "$HELPER_DIR/usbpool_common.py" "$PREFIX/lib/usbpool/usbpool_gui.py" "$PREFIX/bin/usbpool-gui"
-if [[ -n ${SUDO_USER:-} ]]; then
-  UHOME=$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)
-  [[ -n $UHOME ]] && rm -f "$UHOME/.local/share/applications/usbpool-gui.desktop"
-fi
 for f in /usr/share/polkit-1/actions/*.usbpool.policy; do
   [[ -e $f && $f != "/usr/share/polkit-1/actions/$APP_ID.policy" ]] && grep -q "$HELPER_DIR/usbpool-admin" "$f" && rm -f "$f"
 done
@@ -103,16 +97,7 @@ chmod 644 "/usr/share/polkit-1/actions/$APP_ID.policy"
 
 # ------------------------------------------------------------------ settings (/etc/usbpool.conf)
 CONF=/etc/usbpool.conf
-if [[ -f $CONF ]] && ! grep -q '^MOUNT_OPTS_BTRFS=' $CONF; then
-  # Settings from usbpool-gui 0.x: keep the btrfs mount options, drop pool-specific lines.
-  old_opts=$(sed -n 's/^MOUNT_OPTS=//p' $CONF | tail -1)
-  cp -p $CONF "$CONF.0x-backup"
-  sed "s|@HELPER_DIR@|$HELPER_DIR|" "$SRC/data/usbpool.conf" > $CONF
-  [[ -n $old_opts ]] && sed -i "s|^MOUNT_OPTS_BTRFS=.*|MOUNT_OPTS_BTRFS=$old_opts|" $CONF
-  say "Converted $CONF to the new format (old copy: $CONF.0x-backup)."
-elif [[ ! -f $CONF ]]; then
-  sed "s|@HELPER_DIR@|$HELPER_DIR|" "$SRC/data/usbpool.conf" > $CONF
-fi
+[[ -f $CONF ]] || sed "s|@HELPER_DIR@|$HELPER_DIR|" "$SRC/data/usbpool.conf" > $CONF       # keep your settings
 chmod 644 $CONF
 
 # ------------------------------------------------------------------ GUI

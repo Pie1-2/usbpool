@@ -11,11 +11,11 @@ HELPER_DIR="$PREFIX/libexec/usbpool"
 PURGE=no
 [[ ${1:-} == --purge ]] && PURGE=yes
 
-for f in /usr/share/polkit-1/actions/*.usbpool.policy /usr/share/polkit-1/actions/org.local.usbpool.policy; do
+for f in /usr/share/polkit-1/actions/*.usbpool.policy; do
   [[ -e $f ]] && grep -q "$HELPER_DIR/" "$f" && rm -f "$f"
 done
 rm -rf "$HELPER_DIR" "$PREFIX/lib/usbpool"
-rm -f "$PREFIX/bin/usbpool" "$PREFIX/bin/usbpool-gui" "$PREFIX/share/applications/usbpool.desktop" \
+rm -f "$PREFIX/bin/usbpool" "$PREFIX/share/applications/usbpool.desktop" \
       "$PREFIX/share/icons/hicolor/scalable/apps/usbpool.svg"
 rm -rf /opt/usbpool
 
@@ -26,7 +26,7 @@ if [[ $PURGE == yes ]]; then
   echo /etc/usbpool.conf
   read -r -p "Continue? [y/N] " r
   if [[ $r =~ ^[Yy] ]]; then
-    rm -f /etc/udev/rules.d/90-usbpool-*.rules /etc/usbpool.conf /etc/usbpool.conf.0x-backup
+    rm -f /etc/udev/rules.d/90-usbpool-*.rules /etc/usbpool.conf
     cp -p /etc/fstab "/etc/fstab.usbpool-uninstall.$(date +%s)"
     awk '/^# usbpool pool /{skip=1; next} skip{skip=0; next} {print}' /etc/fstab > /etc/fstab.tmp
     mv /etc/fstab.tmp /etc/fstab

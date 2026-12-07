@@ -81,12 +81,11 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     if not members:
         meta = store.meta(pool_id)
         by_sub = {v: k for k, v in meta["slots"].items()}
-        by_serial = {v: k for k, v in (meta.get("legacy_slots") or {}).items()}
         for d in (detected.get(pool_id) or {}).get("disks", []):
             m = {"key": f"b{d['name']}", "slot": None, "size": int(d.get("size") or 0), "used": None,
                  "missing": False}
             _describe(m, d["path"], disks)
-            slot = by_sub.get(m.get("sub")) or by_serial.get(m.get("serial"))
+            slot = by_sub.get(m.get("sub"))
             if slot is not None and str(slot).isdigit():
                 m["slot"], m["key"] = int(slot), f"s{slot}"
             else:

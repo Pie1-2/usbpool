@@ -2,13 +2,13 @@
 """Per-user state: known pools, drive names/colors, and the .usbpool.json file kept on each pool.
 
 Drives are identified by their *member UUID* (udev ID_FS_UUID_SUB): unique per drive in a pool even when
-cheap sticks or USB bridges report missing or duplicate serial numbers. Serials are only a fallback used
-to recognise drives named by older versions.
+cheap sticks or USB bridges report missing or duplicate serial numbers. Serials are only used to suggest a
+name when a known stick goes into a new pool.
 """
 import json
 import os
 
-from .config import LEGACY_USER_CONF, POOL_FILE, USER_CONF
+from .config import POOL_FILE, USER_CONF
 
 VERSION = 3
 
@@ -22,38 +22,21 @@ def _load(path):
         return None
 
 
-def migrate(old):
-    """Older config formats -> v3. v2: pools keyed by uuid with serial-keyed names; v1: single pool."""
-    new = {"version": VERSION, "pools": {}, "forgotten": [], "selected": None, "known_drives": {}}
-    if not old:
-        return new
-    if old.get("version") == VERSION:
-        new.update(old)
-        return new
-    new["known_drives"] = dict(old.get("names") or old.get("sticks") or {})
-    new["forgotten"] = list(old.get("forgotten") or [])
-    new["selected"] = old.get("selected")
-    for pid, p in (old.get("pools") or {}).items():
-        m = p.get("meta") or {}
-        new["pools"][pid] = {
-            "type": "btrfs", "label": p.get("label") or "",
-            "meta": {"members": {}, "slots": {},
-                     "legacy_serials": dict(m.get("sticks") or {}),
-                     "legacy_slots": dict(m.get("devids") or {}),
-                     "profiles": {"data": m.get("data_profile"), "metadata": m.get("metadata_profile")},
-                     "total_devices": m.get("total_devices")}}
-    return new
+def fresh():
+    return {"version": VERSION, "pools": {}, "forgotten": [], "selected": None, "known_drives": {}}
 
 
 class Store:
     def __init__(self, path=USER_CONF):
         self.path = path
-        old = _load(path)
-        if old is None and path == USER_CONF:
-            old = _load(LEGACY_USER_CONF)
-        self.data = migrate(old)
-        if old is None or old.get("version") != VERSION:
-            self.save()
+        data = _load(path)
+        if data is not None and data.get("version") == VERSION:
+            self.data = {**fresh(), **data}
+            return
+        if data is not None:            # unknown format: keep a copy instead of silently overwriting it
+            os.replace(path, path + ".unreadable")
+        self.data = fresh()
+        self.save()
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -102,22 +85,16 @@ class Store:
 
     # ---------------------------------------------------------------- drives
     def drive(self, pool_id, sub, serial=None, slot=None):
-        """Name/color for a pool member, falling back to names from older versions."""
+        """Name/color for a pool member: by member UUID, or by the slot it was last seen in."""
         m = self.meta(pool_id)
         if sub and sub in m["members"]:
             return m["members"][sub]
-        if slot is not None and str(slot) in m["slots"]:
-            s = m["slots"][str(slot)]
-            if s in m["members"]:
-                return m["members"][s]
-        if not serial and slot is not None:
-            serial = m.get("legacy_slots", {}).get(str(slot))
-        if serial:
-            return m.get("legacy_serials", {}).get(serial) or self.data["known_drives"].get(serial) or {}
+        if slot is not None and m["slots"].get(str(slot)) in m["members"]:
+            return m["members"][m["slots"][str(slot)]]
         return {}
 
     def remember(self, pool_id, sub, serial, slot):
-        """Record which member sits in which slot; adopt names from older versions. Returns True on change."""
+        """Record which member sits in which slot. Returns True on change."""
         if not sub:
             return False
         m = self.meta(pool_id)
@@ -125,11 +102,6 @@ class Store:
         if slot is not None and m["slots"].get(str(slot)) != sub:
             m["slots"][str(slot)] = sub
             changed = True
-        if sub not in m["members"]:
-            legacy = self.drive(pool_id, None, serial=serial, slot=slot)
-            if legacy:
-                m["members"][sub] = dict(legacy)
-                changed = True
         if changed:
             m["dirty"] = True
             self.save()
@@ -164,18 +136,12 @@ class Store:
         m = self.meta(pool_id)
         before = json.dumps(m, sort_keys=True)
         pf = _load(path)
-        if pf and not m.get("dirty"):
-            if pf.get("usbpool") == 1:      # v1 file: serial-keyed
-                m.setdefault("legacy_serials", {}).update(pf.get("sticks") or {})
-                m.setdefault("legacy_slots", {}).update(pf.get("devids") or {})
-                if pf.get("data_profile"):
-                    m["profiles"] = {"data": pf.get("data_profile"), "metadata": pf.get("metadata_profile")}
-            else:
-                for k in ("members", "slots"):
-                    if isinstance(pf.get(k), dict):
-                        m[k] = {**m[k], **pf[k]}
-                if isinstance(pf.get("profiles"), dict) and pf["profiles"]:
-                    m["profiles"] = pf["profiles"]
+        if pf and pf.get("usbpool") == 2 and not m.get("dirty"):
+            for k in ("members", "slots"):
+                if isinstance(pf.get(k), dict):
+                    m[k] = {**m[k], **pf[k]}
+            if isinstance(pf.get("profiles"), dict) and pf["profiles"]:
+                m["profiles"] = pf["profiles"]
         want = {"usbpool": 2, "type": self.type(pool_id), "label": self.label(pool_id),
                 "profiles": m.get("profiles") or {}, "members": m["members"], "slots": m["slots"]}
         writable = os.access(mnt, os.W_OK)

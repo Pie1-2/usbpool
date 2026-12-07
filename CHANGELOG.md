@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 — 2026-12-07
+
+- Removed the upgrade path from the unreleased "usbpool-gui" prototype (old settings, config and pool-file
+  formats). Nothing changes for 1.0.0 installations.
+- If the settings file is in a format the app does not recognise, it is now kept as
+  `config.json.unreadable` instead of being overwritten.
+
 ## 1.0.0 — 2026-12-07
 
 First public release.

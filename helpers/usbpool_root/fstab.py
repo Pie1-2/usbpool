@@ -9,7 +9,6 @@ from .common import capture, die, run
 
 FSTAB = "/etc/fstab"
 MARK = "# usbpool pool "
-LEGACY_MARKS = ("# usbpool-gui pool", "# USB pool:")
 
 
 def entries(path=None):
@@ -73,7 +72,7 @@ def remove(spec):
         fields = line.split()
         if fields and fields[0] == spec:
             removed += 1
-            while keep and keep[-1].lstrip().startswith((MARK,) + LEGACY_MARKS):
+            while keep and keep[-1].lstrip().startswith(MARK):
                 keep.pop()
             while keep and not keep[-1].strip():
                 keep.pop()
