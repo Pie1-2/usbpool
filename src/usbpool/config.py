@@ -2,7 +2,7 @@
 """Paths and project constants. install.sh rewrites APP_ID/REPO_URL lines when packaging."""
 import os
 
-VERSION = "1.0.1"
+VERSION = "1.1.1"
 APP_NAME = "USB Pool"
 APP_ID = "io.github.pie1-2.usbpool"          # polkit action prefix; set by install.sh
 REPO_URL = "https://github.com/Pie1-2/usbpool"   # set by install.sh / before publishing

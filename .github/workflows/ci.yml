@@ -15,6 +15,14 @@ jobs:
           git fetch -q origin "$GITHUB_REF"
           git checkout -q --detach "$GITHUB_SHA"
           git log -1 --format='%H %s'
+      - name: Release tag matches the version in the code
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' src/usbpool/config.py)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but VERSION in src/usbpool/config.py is $version"
+            exit 1
+          fi
       - name: Install tools
         run: |
           sudo apt-get update -q
