@@ -223,7 +223,8 @@ def mount(conf, pool, degraded=False):
 
 
 def unmount(pool):
-    mounts.umount(require_mounted(pool))
+    require_mounted(pool)
+    mounts.umount_all(pool["fs_uuid"])
 
 
 def check_start(pool, repair=False):
@@ -273,16 +274,8 @@ def remove_missing(pool):
 
 
 def destroy(conf, pool):
-    if pool["mounted_at"]:
-        mounts.umount(pool["mounted_at"])
-    for d in pool["devices"]:
-        if d["missing"]:
-            continue
-        disk = devices.disk_of(d["path"])
-        why = devices.pool_drive_problem(disk, conf)
-        if why:
-            die(f"{d['path']}: refusing to erase ({why})")
-        devices.wipe(disk)
+    mounts.umount_all(pool["fs_uuid"])
+    devices.wipe_members([d["path"] for d in pool["devices"] if not d["missing"]], conf)
     run("btrfs", "device", "scan", "--forget", check=False)
 
 

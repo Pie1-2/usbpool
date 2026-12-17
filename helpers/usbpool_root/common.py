@@ -110,6 +110,17 @@ def have(tool):
     return any(os.access(os.path.join(d, tool), os.X_OK) for d in ENV["PATH"].split(":"))
 
 
+def normal_spec(spec):
+    """An fstab source as TAG=value, without the quotes and \\040-style escapes fstab allows."""
+    spec = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), spec)
+    k, sep, v = spec.partition("=")
+    if not sep or spec.startswith("/"):
+        return spec
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return f"{k.upper()}={v}"
+
+
 def check_uuid(u):
     if not UUID_RE.fullmatch(u or ""):
         die(f"invalid pool id: {u!r}")

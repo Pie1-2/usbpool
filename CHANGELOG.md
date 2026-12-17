@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Safety
+- The helper refuses a drive that was replugged or swapped after you picked it, so a moved `/dev/sdX` name can
+  no longer lead to erasing the wrong drive (needs Linux 5.15 or newer).
+- Eject never detaches a drive that is still in use, and refuses while another partition of it is mounted.
+  It now reports drives that could not be powered off.
+- Destroy erases only the pool's own partitions, not everything else on the same drives.
+- Drives holding LUKS, LVM or ZFS are never erased, even when locked or inactive, and neither is any drive
+  another program has in use. Quoted `UUID="…"` entries in `/etc/fstab` are recognised.
+
+### Added
+- After destroying a pool, the app offers to power off its drives.
+
+### Fixed
+- Destroy finishes cleaning up even if `/etc/fstab` cannot be changed, and tells you which line to delete.
+  Before, the erased pool stayed in the list.
+- Kernel events are no longer blamed on the wrong drive. Names like `sdc`, USB ports and `md127` are reused, so a
+  new drive inherited the errors of the one before it. A drive that was replugged keeps its own history.
+- The kernel events tab really covers 7 days. Before, it only went back to the last boot. A drive's health still
+  depends only on events since the last boot.
+- Diagnostics also hide the serial number a USB bridge reports in the kernel log.
+- Resets of USB 3 drives (`reset SuperSpeed USB device`) count as warnings, like those of USB 2 drives.
+- The kernel events tab lists the newest events first, and diagnostics contain the newest instead of the oldest.
+- Pools mounted at a path with a space, or in several places, are recognised and unmounted completely.
+- "Mount at boot" could not be changed while another pool was unplugged, or before the pool's folder existed.
+
 ## 1.0.1 — 2026-12-07
 
 - Removed the upgrade path from the unreleased "usbpool-gui" prototype (old settings, config and pool-file

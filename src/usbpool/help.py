@@ -105,7 +105,8 @@ G = {
         "failing."),
     "kernel_log": ("Kernel log",
         "Messages from the last 7 days about this drive or its USB port: disconnects, resets, I/O errors. USB "
-        "resets usually mean a weak cable, port, hub or power supply rather than a dying drive."),
+        "resets usually mean a weak cable, port, hub or power supply rather than a dying drive. Only "
+        "messages since the last boot affect the drive's health; the Kernel events tab also lists the earlier ones."),
     "usb.speed": ("USB speed",
         "The speed the drive negotiated. A USB 3 drive showing <b>480 Mb/s</b> is running at USB 2 speed — try "
         "a blue/USB 3 port, another cable, or plugging it in directly instead of through a hub."),
@@ -134,7 +135,8 @@ G = {
     "forget": ("Forget pool",
         "Removes the pool from this list only. Nothing on the drives changes; Import brings it back."),
     "destroy": ("Destroy pool",
-        "Erases all connected drives of the pool so they can be reused. All files are lost."),
+        "Erases the pool from all of its connected drives so they can be reused. All files in it are lost. Other "
+        "partitions on those drives, if any, are kept."),
     "eject": ("Eject",
         "Unmounts the pool, stops it (mdadm), and powers the drives off so they can be unplugged safely."),
     "protect": ("Never offer this drive",

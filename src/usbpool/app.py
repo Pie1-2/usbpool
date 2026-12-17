@@ -24,6 +24,17 @@ from .widgets import (
 )
 
 
+def destroy_result(out):
+    """(warnings, drives that can be powered off) from the output of the helper's destroy command."""
+    warnings, drives = [], []
+    for line in out.splitlines():
+        if line.startswith("WARNING: "):
+            warnings.append(line[len("WARNING: "):])
+        elif line.startswith("DRIVES="):
+            drives = line[len("DRIVES="):].split()
+    return warnings, drives
+
+
 class MainWindow(QMainWindow):
     def __init__(self, store=None):
         super().__init__()
@@ -392,7 +403,7 @@ class MainWindow(QMainWindow):
             p.deleteLater()
         except RuntimeError:
             return
-        self.events = system.parse_events(text)
+        self.events = system.parse_journal(text)
         self.render()
 
     # ------------------------------------------------------------------ rendering
@@ -837,8 +848,8 @@ class MainWindow(QMainWindow):
         label = self.store.label(self.pid)
         text, ok = QInputDialog.getText(
             self, "Destroy pool",
-            f"This unmounts “{label}”, ERASES all of its connected drives and removes it from /etc/fstab.\n"
-            "All files in the pool are lost. The drives can then be used for something else.\n\n"
+            f"This unmounts “{label}”, ERASES it from all of its connected drives and removes it from /etc/fstab.\n"
+            "All files in the pool are lost. Other partitions on those drives, if any, are kept.\n\n"
             f"Type the pool name ({label}) to confirm:")
         if not ok:
             return
@@ -847,8 +858,19 @@ class MainWindow(QMainWindow):
             return
         pid = self.pid
         self.admin(["destroy", pid, label], f"Destroying pool “{label}”",
-                   on_success=lambda _o: (self.store.forget(pid, remember=False),
-                                          self.select_pool(self.store.data.get("selected"))))
+                   on_success=lambda out: self.after_destroy(pid, label, out))
+
+    def after_destroy(self, pid, label, out):
+        self.store.forget(pid, remember=False)
+        self.select_pool(self.store.data.get("selected"))
+        warnings, drives = destroy_result(out)
+        if warnings:
+            QMessageBox.warning(self, "Destroy pool", f"“{label}” was erased, but not everything could be cleaned "
+                                "up:\n\n" + "\n\n".join(warnings))
+        if drives and self.confirm("Eject drives", f"“{label}” was erased. Power off its drives "
+                                   f"({', '.join(d.partition('@')[0] for d in drives)}) so they can be unplugged?\n\n"
+                                   "Choose No to keep using them, for example for a new pool."):
+            self.admin(["power-off"] + drives, "Powering off the drives")
 
     def name_new_drive(self, pid, path, serial, name, color):
         """After a drive joined a pool: key its name by its new member UUID."""
@@ -868,7 +890,7 @@ class MainWindow(QMainWindow):
         d = c["disk"]
         name, color = dlg.name.text().strip() or dlg.color.currentText(), dlg.color.currentData()
         pid = self.pid
-        args = ["add", pid, d["path"]] + (["--grow"] if dlg.grow.isChecked() else [])
+        args = ["add", pid, dialogs.dev_arg(c)] + (["--grow"] if dlg.grow.isChecked() else [])
         self.admin(args, f"Adding {d['path']} as “{name}”",
                    on_success=lambda _o: self.name_new_drive(pid, d["path"], d.get("serial"), name, color))
 
@@ -876,14 +898,15 @@ class MainWindow(QMainWindow):
         dlg = dialogs.ReplaceDialog(self, self.store, self.pool, m, protect=self.protect)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        d = dlg.picker.selected()["disk"]
+        c = dlg.picker.selected()
+        d = c["disk"]
         name, color = dlg.name.text().strip() or m["name"], dlg.color.currentData()
         pid = self.pid
         if self.pool["type"] == "btrfs":
             old = str(m["slot"])
         else:
             old = m.get("path") or "missing"
-        self.admin(["replace", pid, old, d["path"]], f"Replacing {m['name']} with {d['path']}",
+        self.admin(["replace", pid, old, dialogs.dev_arg(c)], f"Replacing {m['name']} with {d['path']}",
                    on_success=lambda _o: self.name_new_drive(pid, d["path"], d.get("serial"), name, color))
 
     def rename_drive(self, m):
