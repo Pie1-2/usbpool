@@ -136,6 +136,7 @@ if [[ $SUITES == *" btrfs "* ]]; then
   log "btrfs: destroy (wrong name is refused)"
   if "$ADMIN" destroy "$ID" wrongname 2>/dev/null; then fail "destroy accepted a wrong name"; fi
   admin destroy "$ID" t_btrfs
+  grep -q "^DRIVES=/dev/loop" "$WORK/last.out" || fail "destroy did not report the erased drives"
   if btrfs filesystem show "$ID" >/dev/null 2>&1; then fail "pool still exists"; fi
 fi
 

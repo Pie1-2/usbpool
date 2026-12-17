@@ -19,6 +19,7 @@ Every argument is validated here, independently of the GUI.
   add ID DEV [--grow]
   replace ID OLD DEV          (OLD: btrfs drive slot number, or mdadm member path / 'missing')
   remove-missing ID
+  power-off DEV...                             (unused USB drives, e.g. after destroying their pool)
   protect KEY | unprotect KEY                  (never offer a drive, by its udev ID_SERIAL)
 
 DEV is /dev/sdX, or /dev/sdX@DISKSEQ to make sure it is still the same drive (/sys/block/sdX/diskseq).
@@ -82,32 +83,62 @@ def cmd_destroy(pool_id, label, conf):
     except Abort:
         pass
     mod.destroy(conf, pool)
+    # The data is gone now, so a problem with the cleanup must not stop the rest of it.
     if spec:
-        fstab.remove(spec)
-    if os.path.exists(udev.rule_path(pool_id)):
-        udev.remove(pool_id)
+        try:
+            fstab.remove(spec)
+        except (Abort, OSError) as e:
+            print(e, flush=True)
+            print(f"WARNING: The pool's line in /etc/fstab could not be removed. Delete the line that starts with "
+                  f"{spec} yourself.", flush=True)
+    rule = udev.rule_path(pool_id)
+    if os.path.exists(rule):
+        try:
+            udev.remove(pool_id)
+        except OSError as e:
+            print(f"WARNING: {rule} could not be removed ({e.strerror}). Delete it yourself.", flush=True)
+    idle = [d for d in pool_disks(pool) if not any(m for n in devices.walk(d) for m in n.get("mountpoints") or [])]
+    if idle:                                # for the GUI, which offers to power them off
+        print("DRIVES=" + " ".join(f"{d['path']}@{devices.diskseq(d['name']) or ''}".rstrip("@") for d in idle))
     if pool["some_missing"]:
         print("Note: some drives of this pool were not connected and still carry its data.", flush=True)
 
 
-def cmd_eject(mod, pool):
-    disks = []
+def pool_disks(pool):
+    """The whole drives a pool's connected members are on, each once."""
+    disks = {}
     for d in pool["devices"]:
         if d.get("path") and not d["missing"]:
             disk = devices.disk_of(d["path"])
-            if disk and disk["path"] not in [x["path"] for x in disks]:
-                disks.append(disk)
+            if disk:
+                disks.setdefault(disk["path"], disk)
+    return list(disks.values())
+
+
+def power_off_all(disks):
+    for disk in disks:
+        devices.require_unused(disk["path"], retries=10)
+    failed = [disk["path"] for disk in disks if not devices.power_off(disk["path"])]
+    if failed:
+        die(f"{', '.join(failed)} could not be powered off; nothing on them is mounted any more")
+    print("The drives can be unplugged now.", flush=True)
+
+
+def cmd_power_off(args, conf):
+    disks = [devices.pick(a, conf) for a in args]
+    for disk in disks:
+        devices.require_no_other_mounts(disk, [])
+    power_off_all(disks)
+
+
+def cmd_eject(mod, pool):
+    disks = pool_disks(pool)
     own = mounts.mounted_targets(pool["fs_uuid"])
     for disk in disks:                      # before unmounting anything
         devices.require_no_other_mounts(disk, own)
     if pool["mounted_at"] or pool.get("md_dev"):
         mod.unmount(pool)
-    for disk in disks:
-        devices.require_unused(disk["path"], retries=10)
-    failed = [disk["path"] for disk in disks if not devices.power_off(disk["path"])]
-    if failed:
-        die(f"the pool is unmounted, but {', '.join(failed)} could not be powered off")
-    print("The drives can be unplugged now.", flush=True)
+    power_off_all(disks)
 
 
 def cmd_merge(mod, pool, member):
@@ -140,6 +171,9 @@ def main():
 
     if cmd == "create":
         cmd_create(rest, conf)
+        return
+    if cmd == "power-off":
+        cmd_power_off(rest, conf)
         return
     if cmd in ("protect", "unprotect") and len(rest) == 1:
         cmd_protect(rest[0], cmd == "protect", conf)

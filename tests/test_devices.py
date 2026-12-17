@@ -195,6 +195,79 @@ class Destroy(Base):
         self.refused("still in use", btrfs.destroy, CONF, self.pool("/dev/sdz", "/dev/sdy"))
 
 
+class DestroyCommand(Base):
+    """`usbpool-admin destroy`: what happens around the erasing, and powering the drives off afterwards."""
+
+    def setUp(self):
+        super().setUp()
+        self.disks = {"/dev/sdz": node(fstype="btrfs", uuid=U), "/dev/sdy": node("sdy", fstype="btrfs", uuid=U)}
+        self.pool = {"id": U, "fs_uuid": U, "label": "p", "mounted_at": None, "some_missing": False,
+                     "devices": [{"path": "/dev/sdz", "missing": False}, {"path": "/dev/sdy", "missing": False}]}
+        self.rule = admin.udev.rule_path(U)
+        self.disks[self.rule] = None            # the rule file "exists"
+        self.fstab_remove, self.udev_remove = mock.Mock(), mock.Mock()
+        for target, name, new in ((admin.pools, "find", lambda *a: (btrfs, self.pool)),
+                                  (admin.fstab, "remove", self.fstab_remove), (admin.udev, "remove", self.udev_remove)):
+            p = mock.patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def destroy(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            admin.cmd_destroy(U, "p", CONF)
+        return out.getvalue()
+
+    def test_clean_run(self):
+        out = self.destroy()
+        self.assertNotIn("WARNING", out)
+        self.assertIn("DRIVES=/dev/sdz@7 /dev/sdy@8\n", out)
+        self.fstab_remove.assert_called_once_with(f"UUID={U}")
+        self.udev_remove.assert_called_once_with(U)
+
+    def test_fstab_failure_does_not_stop_the_cleanup(self):
+        for error in (common.Abort("the fstab check failed"), OSError(errno.EROFS, "Read-only file system")):
+            self.udev_remove.reset_mock()
+            self.fstab_remove.side_effect = error
+            out = self.destroy()
+            self.assertIn(f"WARNING: The pool's line in /etc/fstab could not be removed. Delete the line that "
+                          f"starts with UUID={U}", out)
+            self.udev_remove.assert_called_once_with(U)
+            self.assertIn("DRIVES=", out)
+
+    def test_udev_failure_is_a_warning(self):
+        self.udev_remove.side_effect = OSError(errno.EROFS, "Read-only file system")
+        self.assertIn(f"WARNING: {self.rule}", self.destroy())
+
+    def test_failed_erase_is_still_an_error(self):
+        self.busy.add("/dev/sdy")
+        self.refused("still in use", self.destroy)
+        self.fstab_remove.assert_not_called()
+
+    def test_drive_in_use_otherwise_is_not_offered(self):
+        self.disks["/dev/sdz2"] = partitioned()
+        self.pool["devices"][0]["path"] = "/dev/sdz2"
+        self.assertIn("DRIVES=/dev/sdy@8\n", self.destroy())
+
+    def test_no_sequence_number(self):
+        self.seqs.clear()
+        self.assertIn("DRIVES=/dev/sdz /dev/sdy\n", self.destroy())
+
+    def test_power_off(self):
+        admin.cmd_power_off(["/dev/sdz@7", "/dev/sdy@8"], CONF)
+        self.assertEqual([c[-1] for c in self.commands if c[:2] == ("udisksctl", "power-off")], ["/dev/sdz", "/dev/sdy"])
+
+    def test_power_off_refusals(self):
+        self.refused("not the drive you picked", admin.cmd_power_off, ["/dev/sdz@7", "/dev/sdy@1"], CONF)
+        self.busy.add("/dev/sdy")
+        self.refused("still in use", admin.cmd_power_off, ["/dev/sdz@7", "/dev/sdy@8"], CONF)
+        self.disks["/dev/sdz"] = partitioned()
+        self.refused("in use at /mnt/photos", admin.cmd_power_off, ["/dev/sdz@7"], CONF)
+        self.disks["/dev/sdz"] = node(tran="sata")
+        self.refused("not a USB drive", admin.cmd_power_off, ["/dev/sdz@7"], CONF)
+        self.assertEqual(self.commands, [])
+
+
 class Eject(Base):
     def setUp(self):
         super().setUp()

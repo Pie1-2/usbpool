@@ -178,8 +178,8 @@ def require_no_other_mounts(disk, own):
             die(f"{n['path']} on the same drive is in use at {', '.join(other)}; unmount it first")
 
 
-def check_candidate(arg, conf, pool_id=None):
-    """Return the lsblk node of a USB drive that is safe to erase into a pool, or abort.
+def pick(arg, conf):
+    """Return the lsblk node of a whole USB drive usbpool may manage, or abort.
 
     `arg` is /dev/sdX or /dev/sdX@DISKSEQ. Drive letters move when drives are replugged, so the GUI
     adds the sequence number of the drive the user actually picked.
@@ -200,6 +200,13 @@ def check_candidate(arg, conf, pool_id=None):
     why = pool_drive_problem(disk, conf)
     if why:
         die(f"{dev} is {why}")
+    return disk
+
+
+def check_candidate(arg, conf, pool_id=None):
+    """Return the lsblk node of a USB drive that is safe to erase into a pool, or abort."""
+    disk = pick(arg, conf)
+    dev = disk["path"]
     if int(disk.get("size") or 0) < 1 << 30:
         die(f"{dev} is smaller than 1 GiB")
     key = drive_key(disk)

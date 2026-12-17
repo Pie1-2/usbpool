@@ -11,7 +11,12 @@
 - Drives holding LUKS, LVM or ZFS are never erased, even when locked or inactive, and neither is any drive
   another program has in use. Quoted `UUID="…"` entries in `/etc/fstab` are recognised.
 
+### Added
+- After destroying a pool, the app offers to power off its drives.
+
 ### Fixed
+- Destroy finishes cleaning up even if `/etc/fstab` cannot be changed, and tells you which line to delete.
+  Before, the erased pool stayed in the list.
 - Pools mounted at a path with a space, or in several places, are recognised and unmounted completely.
 - "Mount at boot" could not be changed while another pool was unplugged, or before the pool's folder existed.
 

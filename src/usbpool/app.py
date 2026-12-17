@@ -24,6 +24,17 @@ from .widgets import (
 )
 
 
+def destroy_result(out):
+    """(warnings, drives that can be powered off) from the output of the helper's destroy command."""
+    warnings, drives = [], []
+    for line in out.splitlines():
+        if line.startswith("WARNING: "):
+            warnings.append(line[len("WARNING: "):])
+        elif line.startswith("DRIVES="):
+            drives = line[len("DRIVES="):].split()
+    return warnings, drives
+
+
 class MainWindow(QMainWindow):
     def __init__(self, store=None):
         super().__init__()
@@ -847,8 +858,19 @@ class MainWindow(QMainWindow):
             return
         pid = self.pid
         self.admin(["destroy", pid, label], f"Destroying pool “{label}”",
-                   on_success=lambda _o: (self.store.forget(pid, remember=False),
-                                          self.select_pool(self.store.data.get("selected"))))
+                   on_success=lambda out: self.after_destroy(pid, label, out))
+
+    def after_destroy(self, pid, label, out):
+        self.store.forget(pid, remember=False)
+        self.select_pool(self.store.data.get("selected"))
+        warnings, drives = destroy_result(out)
+        if warnings:
+            QMessageBox.warning(self, "Destroy pool", f"“{label}” was erased, but not everything could be cleaned "
+                                "up:\n\n" + "\n\n".join(warnings))
+        if drives and self.confirm("Eject drives", f"“{label}” was erased. Power off its drives "
+                                   f"({', '.join(d.partition('@')[0] for d in drives)}) so they can be unplugged?\n\n"
+                                   "Choose No to keep using them, for example for a new pool."):
+            self.admin(["power-off"] + drives, "Powering off the drives")
 
     def name_new_drive(self, pid, path, serial, name, color):
         """After a drive joined a pool: key its name by its new member UUID."""

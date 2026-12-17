@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from tests import _paths  # noqa: F401
-from usbpool import dialogs, store, system
+from usbpool import app, dialogs, store, system
 
 
 def disk(name, fstype=None):
@@ -33,6 +33,30 @@ class Candidates(unittest.TestCase):
         for fs in ("crypto_LUKS", "LVM2_member", "zfs_member", "swap"):
             self.assertIn("never erased", self.found(disk("sdx", fs))[0]["problem"])
         self.assertIsNone(self.found(disk("sdx", "vfat"))[0]["problem"])
+
+
+class AfterDestroy(unittest.TestCase):
+    OUT = "$ wipefs -a -f /dev/sdx\nWARNING: Delete the line.\nDRIVES=/dev/sdx@12 /dev/sdy\nOK"
+
+    def run_it(self, out, answer=True):
+        win = mock.Mock()
+        win.confirm.return_value = answer
+        with mock.patch.object(app.QMessageBox, "warning") as warning:
+            app.MainWindow.after_destroy(win, "pid", "p", out)
+        win.store.forget.assert_called_once_with("pid", remember=False)
+        return win, warning
+
+    def test_warns_and_powers_off(self):
+        win, warning = self.run_it(self.OUT)
+        self.assertIn("Delete the line.", warning.call_args.args[2])
+        self.assertIn("(/dev/sdx, /dev/sdy)", win.confirm.call_args.args[1])
+        self.assertEqual(win.admin.call_args.args[0], ["power-off", "/dev/sdx@12", "/dev/sdy"])
+
+    def test_declined_or_nothing_to_offer(self):
+        self.run_it(self.OUT, answer=False)[0].admin.assert_not_called()
+        win, warning = self.run_it("OK")
+        win.confirm.assert_not_called()
+        warning.assert_not_called()
 
 
 class System(unittest.TestCase):
