@@ -94,6 +94,24 @@ class Attribution(unittest.TestCase):
         self.assertEqual(self.blamed(fail), [["md127", "sdc"]])
         self.assertEqual(self.blamed(fail, "md: md127 stopped."), [["sdc"]])
 
+    def test_reboot_reassigns_everything(self):
+        boot = "-- Boot 0123456789abcdef0123456789abcdef --"
+        reset = "usb 4-3: reset SuperSpeed USB device number 2 using xhci_hcd"
+
+        def events(*later):
+            text = "\n".join([log(*plug("4-3", 6, "sdc"), ioerr("sdc"), reset, "md/raid:md127: Disk failure on sdc"),
+                              boot, log(*later)])
+            return [(sorted(e["devs"] | e["ports"] | e["fsdev"]), e["earlier"])
+                    for e in system.parse_events(text) if e["sev"] != "ok"]
+        # another drive at the same name and port
+        self.assertEqual(events(*plug("4-3", 6, "sdc", serial="B2"), ioerr("sdc")), [([], True)] * 3 + [(["sdc"], False)])
+        # the same drive elsewhere; it never logged a disconnect, but is not two drives with one serial
+        self.assertEqual(events(*plug("2-1", 7, "sdf")), [(["sdf"], True), (["2-1"], True), (["sdf"], True)])
+
+    def test_journal_covers_earlier_boots(self):
+        self.assertNotIn("-k", system.JOURNAL_ARGS)         # implies the current boot only
+        self.assertIn("_TRANSPORT=kernel", system.JOURNAL_ARGS)
+
     def test_journal_is_read_newest_first(self):
         msgs = [*plug("4-3", 6, "sdc"), ioerr("sdc"), *unplug("4-3", 6, "sdc"), *plug("1-3", 6, "sdc", serial="B2")]
         self.assertIn("--reverse", system.JOURNAL_ARGS)

@@ -129,8 +129,10 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         m["color"] = cfg.get("color") or "#8a8f98"
         mine = [e for e in pool_events if (m.get("dev") and m["dev"] in e["devs"])
                 or (m.get("port_id") and m["port_id"] in e["ports"])]
-        m["ev_bad"] = sum(1 for e in mine if e["sev"] == BAD)
-        m["ev_warn"] = sum(1 for e in mine if e["sev"] == WARN)
+        # Health only looks at this boot, so a problem that was fixed does not linger for a week.
+        m["ev_bad"] = sum(1 for e in mine if e["sev"] == BAD and not e["earlier"])
+        m["ev_warn"] = sum(1 for e in mine if e["sev"] == WARN and not e["earlier"])
+        m["ev_earlier"] = sum(1 for e in mine if e["sev"] in (BAD, WARN) and e["earlier"])
         m["health"], m["health_text"] = member_health(ptype, m, L["mounted"] or L.get("open"))
     member_list = sorted(members.values(), key=lambda x: (x.get("slot") is None, x.get("slot") or 0, x["key"]))
     for e in pool_events:

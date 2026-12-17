@@ -375,9 +375,13 @@ class DriveHistory:
     """
 
     def __init__(self):
+        self.ambiguous = set()      # ids that two drives had at the same time: cheap sticks share serials
+        self.reboot()
+
+    def reboot(self):
+        """Every name, port and array is handed out anew."""
         self.ports, self.hosts, self.names, self.arrays = {}, {}, {}, {}
         self.last_usb = None
-        self.ambiguous = set()      # ids that two drives had at the same time: cheap sticks share serials
 
     @staticmethod
     def _connection():
@@ -469,9 +473,14 @@ def parse_journal(text):
 
 def parse_events(text):
     """Events from kernel log lines in the order they were logged. Their devs, ports and fsdev are today's
-    names of the drives concerned; names that meanwhile belong to another drive are left out."""
-    events, seen, hist = [], [], DriveHistory()
+    names of the drives concerned; names that meanwhile belong to another drive are left out.
+    "earlier" is set on events from before the last reboot."""
+    events, seen, hist, boot = [], [], DriveHistory(), 0
     for line in text.splitlines():
+        if line.startswith("-- Boot "):
+            hist.reboot()
+            boot += 1
+            continue
         ts, _, rest = line.partition(" ")
         _, sep, msg = rest.partition("kernel: ")
         if not sep or "UFW" in msg or "audit:" in msg:
@@ -491,8 +500,9 @@ def parse_events(text):
         if stopped:
             hist.arrays[stopped.group(1)] = object()        # the next array may get the same number
         sev = "bad" if EV_ERR.search(msg) else "warn" if EV_WARN.search(msg) else "ok"
-        events.append({"ts": ts, "msg": msg, "sev": sev})
+        events.append({"ts": ts, "msg": msg, "sev": sev, "boot": boot})
     for e, (devs, ports, fsdev) in zip(events, seen, strict=True):
+        e["earlier"] = e.pop("boot") != boot
         e["devs"] = {hist.current_name(n, then) for n, then in devs.items()} - {None}
         e["ports"] = {hist.current_port(p, then) for p, then in ports.items()} - {None}
         e["fsdev"] = {hist.current_array(n, then) if n.startswith("md") else hist.current_name(n, then)
@@ -500,7 +510,8 @@ def parse_events(text):
     return events
 
 
-JOURNAL_ARGS = ["journalctl", "-k", "--since=-7d", "-o", "short-iso", "--no-pager", "-n", "5000", "--reverse",
+# _TRANSPORT=kernel instead of -k, which only covers the current boot.
+JOURNAL_ARGS = ["journalctl", "_TRANSPORT=kernel", "--since=-7d", "-o", "short-iso", "--no-pager", "-n", "5000", "--reverse",
                 "-g", JOURNAL_GREP]     # -n with -g implies --reverse anyway
 
 

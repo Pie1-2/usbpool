@@ -59,6 +59,17 @@ class AfterDestroy(unittest.TestCase):
         warning.assert_not_called()
 
 
+class Diagnostics(unittest.TestCase):
+    def test_serials_in_kernel_messages_are_masked(self):
+        text = "usb 4-3: New USB device strings: Mfr=2, SerialNumber=1\nusb 4-3: SerialNumber: BRIDGE01\n" \
+               "usb 1-3: SerialNumber: KNOWN123\nserial KNOWN123"
+        out = dialogs.Masker()(text, ["KNOWN123"])
+        self.assertNotIn("BRIDGE01", out)
+        self.assertNotIn("KNOWN123", out)
+        self.assertIn("SerialNumber=1", out)
+        self.assertEqual(out.count("<serial1>"), 2)
+
+
 class System(unittest.TestCase):
     def test_fstab_notations(self):
         fstab = 'UUID="abc" /mnt/a btrfs defaults 0 0\nLABEL=My\\040Disk /b ext4 defaults 0 0\n'

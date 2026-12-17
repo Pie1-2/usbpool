@@ -894,6 +894,8 @@ class Masker:
     def __call__(self, text, serials=()):
         for s in sorted({s for s in serials if s and len(s) >= 4}, key=len, reverse=True):
             text = text.replace(s, self._sub(s, "serial"))
+        # USB bridges announce a serial of their own in the kernel log, which lsblk and udev do not report.
+        text = re.sub(r"(SerialNumber: )(?!<serial)(\S.*)", lambda m: m[1] + self._sub(m[2].strip(), "serial"), text)
         return UUID_RX.sub(lambda m: self._sub(m.group(0).lower().replace(":", "-"), "uuid"), text)
 
 
