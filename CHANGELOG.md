@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 — 2026-12-17
+
+- The app shows its real version number. 1.1.0 still called itself 1.0.1; it is otherwise the same.
+
+## 1.1.0 — 2026-12-17
 
 ### Safety
 - The helper refuses a drive that was replugged or swapped after you picked it, so a moved `/dev/sdX` name can
