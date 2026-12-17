@@ -403,7 +403,7 @@ class MainWindow(QMainWindow):
             p.deleteLater()
         except RuntimeError:
             return
-        self.events = system.parse_events(text)
+        self.events = system.parse_journal(text)
         self.render()
 
     # ------------------------------------------------------------------ rendering

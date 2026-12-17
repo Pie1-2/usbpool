@@ -17,6 +17,10 @@
 ### Fixed
 - Destroy finishes cleaning up even if `/etc/fstab` cannot be changed, and tells you which line to delete.
   Before, the erased pool stayed in the list.
+- Kernel events are no longer blamed on the wrong drive. Names like `sdc`, USB ports and `md127` are reused, so a
+  new drive inherited the errors of the one before it. A drive that was replugged keeps its own history.
+- Resets of USB 3 drives (`reset SuperSpeed USB device`) count as warnings, like those of USB 2 drives.
+- The kernel events tab lists the newest events first, and diagnostics contain the newest instead of the oldest.
 - Pools mounted at a path with a space, or in several places, are recognised and unmounted completely.
 - "Mount at boot" could not be changed while another pool was unplugged, or before the pool's folder existed.
 

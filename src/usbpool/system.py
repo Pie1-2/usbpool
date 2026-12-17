@@ -360,13 +360,117 @@ def statvfs_usage(mnt):
 EV_ERR = re.compile(r"I/O error|Medium Error|csum failed|checksum error|corrupt(ion)? (detected|found)|"
                     r"unrecoverable|uncorrectable|BTRFS (error|critical)|md/raid.*(Disk failure|not operational)|"
                     r"errs: .*\b(wr|rd|flush|corrupt|gen) [1-9]|over-current|device descriptor read.*error", re.I)
-EV_WARN = re.compile(r"reset \S+[- ]speed|timed? ?out|offline|BTRFS warning|fail|not ready|rejecting I/O|"
+EV_WARN = re.compile(r"reset \S+?[- ]?speed|timed? ?out|offline|BTRFS warning|fail|not ready|rejecting I/O|"
                      r"with status: -?[1-9]|uas_eh_|uas: .*abort|cannot enable|unable to enumerate", re.I)
-JOURNAL_GREP = r"(BTRFS|md/raid|md[0-9]+|usb [0-9]+-[0-9.]+:|sd[a-z]+|uas)"
+JOURNAL_GREP = r"(BTRFS|md/raid|md[0-9]+|usb [0-9]+-[0-9.]+:|sd[a-z]+|uas|scsi host[0-9]+:)"
+
+
+class DriveHistory:
+    """Follows which drive was behind a name (sdc), USB port (4-3) or array (md127) while reading the log.
+
+    The kernel reuses all of these, so an old message about "sdc" may be about a drive that is long gone.
+    Feed the messages to see() in the order they were logged; afterwards current_name() and friends
+    translate what a message referred to into today's names, or None if that drive is not there any more.
+    A drive that was unplugged and came back is recognised by its USB ids and serial number.
+    """
+
+    def __init__(self):
+        self.ports, self.hosts, self.names, self.arrays = {}, {}, {}, {}
+        self.last_usb = None
+        self.ambiguous = set()      # ids that two drives had at the same time: cheap sticks share serials
+
+    @staticmethod
+    def _connection():
+        return {"open": True, "ids": None, "serial": None, "hosted": False}
+
+    def port(self, port):
+        return self.ports.setdefault(port, self._connection())
+
+    def name(self, name):
+        return self.names.setdefault(name, {"conn": self._connection(), "lun": None})
+
+    def array(self, name):
+        return self.arrays.setdefault(name, object())
+
+    def see(self, msg):
+        m = re.match(r"usb (\d+-[\d.]+): (.*)", msg)
+        if m:
+            self._usb(m.group(1), m.group(2))
+            return
+        m = re.match(r"scsi host(\d+): (?:usb-storage (\d+-[\d.]+):|(uas)\b)?", msg)
+        if m:
+            conn = self.port(m.group(2)) if m.group(2) else None
+            if m.group(3) and self.last_usb and self.last_usb["open"] and not self.last_usb["hosted"]:
+                conn = self.last_usb            # uas does not log its port, but follows the drive's usb lines
+            conn = conn or self._connection()
+            conn["hosted"] = True
+            self.hosts[m.group(1)] = conn
+            return
+        m = re.match(r"sd (\d+):(\d+:\d+:\d+): \[(sd[a-z]+)\]", msg)
+        if m:
+            host, lun, name = m.groups()
+            cur = self.names.get(name)
+            if host not in self.hosts:          # attached before the log starts
+                self.hosts[host] = cur["conn"] if cur and cur["lun"] is None else self._connection()
+            if cur and cur["conn"] is self.hosts[host] and cur["lun"] in (None, lun):
+                cur["lun"] = lun
+            else:
+                self.names[name] = {"conn": self.hosts[host], "lun": lun}
+
+    def _usb(self, port, text):
+        conn = self.ports.get(port)
+        if re.match(r"new .*USB device number", text):
+            if not conn or conn["ids"] or not conn["open"]:         # else: another try at the same drive
+                conn = self.ports[port] = self._connection()
+        elif text.startswith("New USB device found"):
+            if not conn or conn["ids"] or not conn["open"]:
+                conn = self.ports[port] = self._connection()
+            conn["ids"] = re.sub(r", bcdDevice.*", "", text)
+        elif text.startswith("SerialNumber: "):
+            conn = self.port(port)
+            conn["serial"] = text[len("SerialNumber: "):].strip()
+            ident = self._ident(conn)
+            if any(c is not conn and c["open"] and self._ident(c) == ident for c in self.ports.values()):
+                self.ambiguous.add(ident)
+        elif text.startswith(("USB disconnect", "unable to enumerate")):
+            self.port(port)["open"] = False
+        self.last_usb = self.port(port)
+
+    @staticmethod
+    def _ident(conn):
+        return (conn["ids"], conn["serial"]) if conn["ids"] and conn["serial"] else None
+
+    def _same_drive(self, old, new):
+        ident = self._ident(old)
+        return new["open"] and ident is not None and ident == self._ident(new) and ident not in self.ambiguous
+
+    def current_name(self, name, then):
+        same = self.names.get(name) is then
+        if same and then["conn"]["open"]:
+            return name
+        return next((n for n, now in self.names.items()
+                     if now["lun"] == then["lun"] and self._same_drive(then["conn"], now["conn"])),
+                    name if same else None)
+
+    def current_port(self, port, then):
+        same = self.ports.get(port) is then
+        if same and then["open"]:
+            return port
+        return next((p for p, now in self.ports.items() if self._same_drive(then, now)), port if same else None)
+
+    def current_array(self, name, then):
+        return name if self.arrays.get(name) is then else None
+
+
+def parse_journal(text):
+    """Events from the output of JOURNAL_ARGS (newest first), oldest first."""
+    return parse_events("\n".join(reversed(text.splitlines())))
 
 
 def parse_events(text):
-    events = []
+    """Events from kernel log lines in the order they were logged. Their devs, ports and fsdev are today's
+    names of the drives concerned; names that meanwhile belong to another drive are left out."""
+    events, seen, hist = [], [], DriveHistory()
     for line in text.splitlines():
         ts, _, rest = line.partition(" ")
         _, sep, msg = rest.partition("kernel: ")
@@ -379,12 +483,25 @@ def parse_events(text):
             devs = set(re.findall(r"\b(sd[a-z]{1,3})\d*\b", msg))
             fsdev = set(re.findall(r"\b(md\d+)\b", msg))
         ports = set(re.findall(r"usb (\d+-[\d.]+):", msg))
+        msg = msg.strip()
+        hist.see(msg)
+        seen.append(({n: hist.name(n) for n in devs}, {p: hist.port(p) for p in ports},
+                     {n: hist.array(n) if n.startswith("md") else hist.name(n) for n in fsdev}))
+        stopped = re.match(r"md: (md\d+) stopped", msg)
+        if stopped:
+            hist.arrays[stopped.group(1)] = object()        # the next array may get the same number
         sev = "bad" if EV_ERR.search(msg) else "warn" if EV_WARN.search(msg) else "ok"
-        events.append({"ts": ts, "msg": msg.strip(), "devs": devs, "fsdev": fsdev, "ports": ports, "sev": sev})
+        events.append({"ts": ts, "msg": msg, "sev": sev})
+    for e, (devs, ports, fsdev) in zip(events, seen, strict=True):
+        e["devs"] = {hist.current_name(n, then) for n, then in devs.items()} - {None}
+        e["ports"] = {hist.current_port(p, then) for p, then in ports.items()} - {None}
+        e["fsdev"] = {hist.current_array(n, then) if n.startswith("md") else hist.current_name(n, then)
+                      for n, then in fsdev.items()} - {None}
     return events
 
 
-JOURNAL_ARGS = ["journalctl", "-k", "--since=-7d", "-o", "short-iso", "--no-pager", "-n", "5000", "-g", JOURNAL_GREP]
+JOURNAL_ARGS = ["journalctl", "-k", "--since=-7d", "-o", "short-iso", "--no-pager", "-n", "5000", "--reverse",
+                "-g", JOURNAL_GREP]     # -n with -g implies --reverse anyway
 
 
 # ----------------------------------------------------------------------------- distro hints
