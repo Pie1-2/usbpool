@@ -307,8 +307,7 @@ def mount(conf, pool, degraded=False):
 
 
 def unmount(pool):
-    if pool["mounted_at"]:
-        mounts.umount(pool["mounted_at"])
+    mounts.umount_all(pool["fs_uuid"])
     if pool["md_dev"]:
         run("mdadm", "--stop", pool["md_dev"])
 
@@ -371,12 +370,7 @@ def remove_missing(pool):
 def destroy(conf, pool):
     paths = [d["path"] for d in pool["devices"] if d["path"] and not d["missing"]]
     unmount(pool)
-    for p in paths:
-        disk = devices.disk_of(p)
-        why = devices.pool_drive_problem(disk, conf)
-        if why:
-            die(f"{p}: refusing to erase ({why})")
-        devices.wipe(disk)              # zeroes the md superblock and every other signature
+    devices.wipe_members(paths, conf)       # zeroes the md superblock and every other signature
 
 
 def file_manager_rule(pool, shown_sub=None):

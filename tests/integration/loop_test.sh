@@ -52,6 +52,7 @@ mnt_of()  { status "$1" | field 'd["mounted_at"]'; }
 cleanup() {
   local rc=$?
   set +e
+  umount "$WORK/a b" 2>/dev/null
   clean_test_state
   rm -rf "$WORK"
   if [[ $rc -eq 0 ]]; then
@@ -84,13 +85,17 @@ if [[ $SUITES == *" btrfs "* ]]; then
   log "btrfs: refuses a drive that is already in the pool"
   if "$ADMIN" add "$ID" "$A" 2>/dev/null; then fail "added a member twice"; fi
 
+  log "btrfs: refuses a drive that is not the one picked any more"
+  if "$ADMIN" add "$ID" "$C@1" 2>"$WORK/seq.err"; then fail "accepted a stale sequence number"; fi
+  grep -q "not the drive you picked" "$WORK/seq.err" || { cat "$WORK/seq.err"; fail "unexpected error"; }
+
   log "btrfs: scrub"
   admin check-start "$ID"
   for _ in $(seq 60); do status "$ID" | field 'd["check"]["fields"].get("Status")' | grep -q running || break; sleep 1; done
   status "$ID" | field 'd["check"]["fields"].get("Error summary")' | grep -q "no errors" || fail "scrub reported errors"
 
   log "btrfs: add a third drive and rebalance"
-  admin add "$ID" "$C" --grow
+  admin add "$ID" "$C@$(cat "/sys/block/${C#/dev/}/diskseq")" --grow
   if "$ADMIN" replace "$ID" 2 "$D" 2>"$WORK/busy.err"; then
     btrfs balance status "$M" | grep -q "No balance found" || fail "replace started during a rebalance"
   else
@@ -115,6 +120,12 @@ if [[ $SUITES == *" btrfs "* ]]; then
   M=$(mnt_of "$ID"); [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
   [[ $(status "$ID" | field 'd["some_missing"]') == True ]] || fail "missing drive not reported"
   admin remove-missing "$ID"
+
+  log "btrfs: unmounts a pool that is mounted twice, once at a path with a space"
+  mkdir -p "$WORK/a b"; mount --bind "$M" "$WORK/a b"
+  admin umount "$ID"
+  [[ -z $(findmnt -rn -S "UUID=$ID") ]] || fail "still mounted somewhere"
+  admin mount "$ID"
 
   log "btrfs: file-manager rule"
   SUB=$(status "$ID" | field 'd["devices"][0]["sub"]')

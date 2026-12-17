@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Block-device facts and the safety rules for drives usbpool may erase."""
+import errno
 import json
 import os
 import re
+import time
 
-from .common import capture, die, run
+from .common import capture, die, normal_spec, run
 
+# Contents that are never erased, even when not in use right now.
+KEEP_FSTYPES = {"swap": "swap space", "crypto_LUKS": "a LUKS-encrypted volume", "LVM2_member": "an LVM volume",
+                "zfs_member": "part of a ZFS pool"}
 LSBLK_COLS = "NAME,PATH,TYPE,TRAN,RM,ROTA,SIZE,MOUNTPOINTS,FSTYPE,UUID,PARTUUID,LABEL,PARTLABEL,SERIAL,MODEL"
 
 
@@ -108,11 +113,8 @@ def fstab_refs():
                     if not fields or fields[0].startswith("#"):
                         continue
                     for spec in fields[:2] if path.endswith("crypttab") else fields[:1]:
-                        if "=" in spec:
-                            k, _, v = spec.partition("=")
-                            refs.add(f"{k.upper()}={v}")
-                        elif spec.startswith("/dev/"):
-                            refs.add("DEV=" + os.path.realpath(spec))
+                        spec = normal_spec(spec)
+                        refs.add("DEV=" + os.path.realpath(spec) if spec.startswith("/dev/") else spec)
         except OSError:
             pass
     return refs
@@ -141,16 +143,60 @@ def pool_drive_problem(disk, conf):
     return None
 
 
-def check_candidate(dev, conf, pool_id=None):
-    """Return the lsblk node of a USB drive that is safe to erase into a pool, or abort."""
+def diskseq(name):
+    """The kernel's sequence number for this attached disk; a replugged or swapped drive gets a new one."""
+    try:
+        with open(f"/sys/block/{name}/diskseq") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def open_unused(path):
+    """Open a block device exclusively: fails with EBUSY while anything (mount, RAID, LVM, ZFS...) uses it."""
+    return os.open(path, os.O_RDONLY | os.O_EXCL | os.O_CLOEXEC)
+
+
+def require_unused(path, retries=0):
+    for attempt in range(retries + 1):
+        try:
+            os.close(open_unused(path))
+            return
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                die(f"cannot open {path}: {e.strerror}")
+        if attempt < retries:
+            time.sleep(0.3)
+    die(f"{path} is still in use by the system")
+
+
+def require_no_other_mounts(disk, own):
+    """Abort if the disk also carries mounted filesystems other than those mounted at `own`."""
+    for n in walk(disk):
+        other = [m for m in (n.get("mountpoints") or []) if m and m not in own]
+        if other:
+            die(f"{n['path']} on the same drive is in use at {', '.join(other)}; unmount it first")
+
+
+def check_candidate(arg, conf, pool_id=None):
+    """Return the lsblk node of a USB drive that is safe to erase into a pool, or abort.
+
+    `arg` is /dev/sdX or /dev/sdX@DISKSEQ. Drive letters move when drives are replugged, so the GUI
+    adds the sequence number of the drive the user actually picked.
+    """
+    dev, _, seq = arg.partition("@")
     loop_ok = conf["ALLOW_LOOP"] == "yes"
     if not (re.fullmatch(r"/dev/sd[a-z]{1,3}", dev) or (loop_ok and re.fullmatch(r"/dev/loop\d+", dev))):
         die(f"{dev}: only whole USB disks (/dev/sdX) are accepted")
     if not os.path.exists(dev):
         die(f"{dev} does not exist")
+    now = diskseq(os.path.basename(dev))
+    if "@" in arg and (not seq or seq != now):
+        die(f"{dev} is not the drive you picked any more (drives were plugged in or out); rescan and pick it again")
     disk = disk_of(dev)
     if not disk or disk.get("path") != dev:
         die(f"{dev} is not a whole disk")
+    disk["diskseq"] = now
     why = pool_drive_problem(disk, conf)
     if why:
         die(f"{dev} is {why}")
@@ -164,8 +210,11 @@ def check_candidate(dev, conf, pool_id=None):
         mounts = [m for m in (n.get("mountpoints") or []) if m]
         if mounts:
             die(f"{n['path']} is mounted at {', '.join(mounts)}; unmount it first")
-        if n.get("fstype") in ("swap",) or n.get("type") in ("crypt", "lvm"):
-            die(f"{n['path']} is in use ({n.get('fstype') or n.get('type')})")
+        if n.get("type") in ("crypt", "lvm"):
+            die(f"{n['path']} is in use ({n['type']})")
+        if n.get("fstype") in KEEP_FSTYPES:
+            die(f"{n['path']} holds {KEEP_FSTYPES[n['fstype']]}, which usbpool never erases; to reuse the drive, "
+                "remove that yourself first (for example with wipefs)")
         if node_refs(n) & refs:
             die(f"{n['path']} is listed in /etc/fstab or /etc/crypttab; remove that entry first")
         holders = f"/sys/class/block/{n['name']}/holders"
@@ -184,15 +233,40 @@ def check_candidate(dev, conf, pool_id=None):
             if n.get("uuid") == pool_id:
                 die(f"{n['path']} is already part of this pool")
             die(f"{n['path']} is a drive of an mdadm array; destroy that pool first")
+    require_unused(dev, retries=3)          # whatever the checks above do not know about
     return disk
 
 
+def _wipe_node(n):
+    if n.get("fstype") == "linux_raid_member":
+        run("mdadm", "--zero-superblock", "--force", n["path"], check=False)
+    run("wipefs", "-a", "-f", n["path"])
+
+
+def wipe_members(paths, conf):
+    """Erase the pool's own devices. Other partitions on the same drives are left alone."""
+    nodes = []
+    for path in paths:
+        disk = disk_of(path)
+        why = pool_drive_problem(disk, conf)
+        if why:
+            die(f"{path}: refusing to erase ({why})")
+        node = next((n for n in walk(disk) if os.path.realpath(n["path"]) == os.path.realpath(path)), None)
+        if not node:
+            die(f"{path} disappeared; nothing was erased")
+        require_unused(path, retries=10)
+        nodes.append(node)
+    for n in nodes:             # only once every member has passed
+        _wipe_node(n)
+    run("udevadm", "settle")
+
+
 def wipe(disk):
-    """Remove every signature (filesystems, RAID superblocks, partition tables) from a drive."""
+    """Remove every signature (filesystems, RAID superblocks, partition tables) from a checked candidate."""
+    if diskseq(disk["name"]) != disk["diskseq"]:
+        die(f"{disk['path']} was unplugged or swapped; nothing on it was erased")
     for n in reversed(list(walk(disk))):
-        if n.get("fstype") == "linux_raid_member":
-            run("mdadm", "--zero-superblock", "--force", n["path"], check=False)
-        run("wipefs", "-a", "-f", n["path"])
+        _wipe_node(n)
     if disk.get("type") == "disk":
         run("blockdev", "--rereadpt", disk["path"], check=False)
     run("udevadm", "settle")
@@ -203,8 +277,12 @@ def power_off(disk_path):
     if capture("which", "udisksctl")[0] == 0:
         if run("udisksctl", "power-off", "--no-user-interaction", "-b", disk_path, check=False) == 0:
             return True
+    if not os.path.exists(disk_path):
+        return True             # went away together with another drive in the same enclosure
     name = os.path.basename(disk_path)
+    fd = None
     try:
+        fd = open_unused(disk_path)     # never pull a drive that is in use; held so nothing can mount it meanwhile
         with open(f"/sys/block/{name}/device/delete", "w") as f:
             f.write("1\n")
         print(f"Detached {disk_path} from the system.", flush=True)
@@ -212,3 +290,6 @@ def power_off(disk_path):
     except OSError as e:
         print(f"Could not power off {disk_path}: {e}", flush=True)
         return False
+    finally:
+        if fd is not None:
+            os.close(fd)

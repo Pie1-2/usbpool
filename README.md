@@ -88,15 +88,19 @@ usbpool can erase drives, so it is careful about which ones:
 - The root helper checks every drive again before erasing it, independently of the GUI. It refuses drives
   that:
   - are mounted
-  - are used as swap, LVM or LUKS
+  - hold swap, LVM, LUKS or ZFS, even when not in use at the moment
+  - are in use by anything else
   - are listed in `/etc/fstab` or `/etc/crypttab`
   - belong to another pool
+  - are no longer the drive you picked, because drives were plugged in or out since
+- **Destroy** erases only the pool itself. Other partitions on the same drives are kept.
+- **Eject** refuses while anything else on those drives is mounted, and never detaches a drive that is in use.
 - Drives with data on them need their own **"Yes, erase it"** tick. Large external drives with data get a
   red "backup drive?" warning, and the summary asks you to type the pool name.
 - Right-click a drive and choose **Never offer this drive** to protect it permanently, for example your
   backup disk. This is stored as `PROTECTED=` in `/etc/usbpool.conf`.
-- Every `/etc/fstab` change is backed up first, checked with `findmnt --verify`, and rolled back if the check
-  fails.
+- Every `/etc/fstab` change is backed up first, checked with `findmnt --verify`, and rolled back if the change
+  caused an error.
 
 **Privileges:**
 - The GUI runs as your user. Two small root-owned helpers do the privileged work through polkit.

@@ -837,8 +837,8 @@ class MainWindow(QMainWindow):
         label = self.store.label(self.pid)
         text, ok = QInputDialog.getText(
             self, "Destroy pool",
-            f"This unmounts “{label}”, ERASES all of its connected drives and removes it from /etc/fstab.\n"
-            "All files in the pool are lost. The drives can then be used for something else.\n\n"
+            f"This unmounts “{label}”, ERASES it from all of its connected drives and removes it from /etc/fstab.\n"
+            "All files in the pool are lost. Other partitions on those drives, if any, are kept.\n\n"
             f"Type the pool name ({label}) to confirm:")
         if not ok:
             return
@@ -868,7 +868,7 @@ class MainWindow(QMainWindow):
         d = c["disk"]
         name, color = dlg.name.text().strip() or dlg.color.currentText(), dlg.color.currentData()
         pid = self.pid
-        args = ["add", pid, d["path"]] + (["--grow"] if dlg.grow.isChecked() else [])
+        args = ["add", pid, dialogs.dev_arg(c)] + (["--grow"] if dlg.grow.isChecked() else [])
         self.admin(args, f"Adding {d['path']} as “{name}”",
                    on_success=lambda _o: self.name_new_drive(pid, d["path"], d.get("serial"), name, color))
 
@@ -876,14 +876,15 @@ class MainWindow(QMainWindow):
         dlg = dialogs.ReplaceDialog(self, self.store, self.pool, m, protect=self.protect)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        d = dlg.picker.selected()["disk"]
+        c = dlg.picker.selected()
+        d = c["disk"]
         name, color = dlg.name.text().strip() or m["name"], dlg.color.currentData()
         pid = self.pid
         if self.pool["type"] == "btrfs":
             old = str(m["slot"])
         else:
             old = m.get("path") or "missing"
-        self.admin(["replace", pid, old, d["path"]], f"Replacing {m['name']} with {d['path']}",
+        self.admin(["replace", pid, old, dialogs.dev_arg(c)], f"Replacing {m['name']} with {d['path']}",
                    on_success=lambda _o: self.name_new_drive(pid, d["path"], d.get("serial"), name, color))
 
     def rename_drive(self, m):

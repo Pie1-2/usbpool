@@ -38,6 +38,7 @@ def candidates(store, hide_pool=None):
     """USB drives with (problem or None, warning or None) — an unprivileged mirror of the helper's checks."""
     conf = system.load_sys_conf()
     allow_loop = conf.get("ALLOW_LOOP", "no") == "yes"
+    seqs = system.disk_seqs()       # before lsblk: if a drive changes in between, the helper refuses it
     blk = system.lsblk_all()
     sys_disks = system.system_disk_names(blk)
     specs = system.fstab_specs()
@@ -69,13 +70,21 @@ def candidates(store, hide_pool=None):
             problem = f"part of pool “{store.label(pool_of[0]) if pool_of[0] in store.pools() else pool_of[1]['label'] or pool_of[0][:8]}”"
         elif any(system.node_specs(n) & specs for n in system.walk(d)):
             problem = "used in /etc/fstab or /etc/crypttab"
+        elif system.kept_content(d):
+            problem = f"holds {system.kept_content(d)} (never erased)"
         elif size < GIB:
             problem = "smaller than 1 GiB"
         if not problem and system.has_content(d) and system.drive_class(d) in ("hdd", "ssd") and size >= BACKUP_SIZE:
             warn = "This looks like it could be a backup or data drive. Make sure you really want to erase it."
         out.append({"disk": d, "problem": problem, "warn": warn, "key": key, "size": size,
-                    "cls": system.drive_class(d), "content": system.has_content(d)})
+                    "cls": system.drive_class(d), "content": system.has_content(d), "seq": seqs.get(d["name"])})
     return out
+
+
+def dev_arg(c):
+    """Helper argument for a picked drive. The sequence number makes the helper refuse if /dev/sdX has
+    become a different drive since the list was made."""
+    return c["disk"]["path"] + (f"@{c['seq']}" if c.get("seq") else "")
 
 
 class DrivePicker(QWidget):
@@ -251,7 +260,7 @@ class CreateWizard(QWizard):
         return self.p_opts.name.text().strip()
 
     def args(self):
-        devs = [c["disk"]["path"] for c in self.drives()]
+        devs = [dev_arg(c) for c in self.drives()]
         fstab = "yes" if self.p_opts.fstab.isChecked() else "no"
         if self.pool_type() == "btrfs":
             return ["create", "btrfs", self.label(), self.level(), self.metadata(), fstab] + devs

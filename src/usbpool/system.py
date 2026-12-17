@@ -75,6 +75,16 @@ def lsblk_all():
 _udev_cache = {}
 
 
+def disk_seqs():
+    """{disk name: kernel sequence number}; a replugged or swapped drive gets a new number."""
+    try:
+        names = os.listdir("/sys/block")
+    except OSError:
+        return {}
+    seqs = {n: read(f"/sys/block/{n}/diskseq") for n in names}
+    return {n: s for n, s in seqs.items() if s}
+
+
 def udev_props(path, max_age=30):
     now = time.monotonic()
     hit = _udev_cache.get(path)
@@ -126,6 +136,15 @@ def contents_text(d):
     return ", ".join(parts) if parts else "empty (no filesystem found)"
 
 
+# Contents the root helper refuses to erase, even when not in use right now.
+KEEP_FSTYPES = {"swap": "swap space", "crypto_LUKS": "a LUKS-encrypted volume", "LVM2_member": "an LVM volume",
+                "zfs_member": "part of a ZFS pool"}
+
+
+def kept_content(d):
+    return next((KEEP_FSTYPES[n["fstype"]] for n in walk(d) if n.get("fstype") in KEEP_FSTYPES), None)
+
+
 def has_content(d):
     return any(n.get("fstype") for n in walk(d)) or bool(d.get("children"))
 
@@ -150,6 +169,17 @@ def system_disk_names(blk):
     return names
 
 
+def normal_spec(spec):
+    """An fstab source as TAG=value, without the quotes and escapes fstab allows (mirrors the root helper)."""
+    spec = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), spec)
+    k, sep, v = spec.partition("=")
+    if not sep or spec.startswith("/"):
+        return spec
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return f"{k.upper()}={v}"
+
+
 def fstab_specs():
     specs = set()
     for path in ("/etc/fstab", "/etc/crypttab"):
@@ -158,11 +188,8 @@ def fstab_specs():
             if not fields or fields[0].startswith("#"):
                 continue
             for spec in (fields[:2] if path.endswith("crypttab") else fields[:1]):
-                if "=" in spec:
-                    k, _, v = spec.partition("=")
-                    specs.add(f"{k.upper()}={v}")
-                elif spec.startswith("/dev/"):
-                    specs.add("DEV=" + os.path.realpath(spec))
+                spec = normal_spec(spec)
+                specs.add("DEV=" + os.path.realpath(spec) if spec.startswith("/dev/") else spec)
     return specs
 
 
@@ -179,7 +206,7 @@ def fstab_has(fs_uuid):
         return None
     for line in (read("/etc/fstab", "") or "").splitlines():
         f = line.split()
-        if f and f[0] == f"UUID={fs_uuid}":
+        if f and normal_spec(f[0]) == f"UUID={fs_uuid}":
             return f[1] if len(f) > 1 else "?"
     return None
 
@@ -187,12 +214,11 @@ def fstab_has(fs_uuid):
 def mounted_target(fs_uuid):
     if not fs_uuid:
         return None
-    rc, out, _ = run(["findmnt", "-n", "-l", "-o", "TARGET,UUID"])
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1] == fs_uuid:
-            return parts[0]
-    return None
+    rc, out, _ = run(["findmnt", "-J", "-l", "-o", "TARGET,UUID"])        # JSON: paths may contain spaces
+    try:
+        return next((m["target"] for m in json.loads(out)["filesystems"] if m.get("uuid") == fs_uuid), None)
+    except (ValueError, KeyError):
+        return None
 
 
 def mount_source(mnt):

@@ -212,7 +212,8 @@ class Fstab(unittest.TestCase):
         with open(self.path, "w") as f:
             f.write("UUID=root / btrfs defaults 0 0\n")
         self.patches = [mock.patch.object(fstab, "FSTAB", self.path),
-                        mock.patch.object(fstab, "capture", return_value=(0, "", "")),
+                        mock.patch.object(fstab, "capture", lambda *a, **k: (0, self.verify(), "")),
+                        mock.patch.object(fstab.os, "makedirs"),
                         mock.patch.object(fstab, "run", return_value=0)]
         for p in self.patches:
             p.start()
@@ -225,6 +226,49 @@ class Fstab(unittest.TestCase):
     def read(self):
         with open(self.path) as f:
             return f.read()
+
+    bad = ()        # sources `findmnt --verify` cannot reach
+
+    def verify(self):
+        """Imitates `findmnt --verify` (util-linux 2.42)."""
+        out, errors = "", 0
+        for line in self.read().splitlines():
+            f = line.split()
+            if len(f) < 2 or f[0].startswith("#"):
+                continue
+            if f[0] in self.bad:
+                errors += 1
+                out += f"{f[1]}\n   [E] unreachable on boot required source: {f[0]}\n"
+        return out + f"\n0 parse errors, {errors} error{'s' if errors != 1 else ''}, 0 warnings\n"
+
+    def test_unplugged_other_pool_does_not_block_changes(self):
+        fstab.add("UUID=other", "/mnt/other", "btrfs", "noatime", "other")
+        self.bad = ("UUID=other",)
+        fstab.add("UUID=abc", "/mnt/pool", "btrfs", "noatime", "pool")
+        self.assertIn("UUID=abc", self.read())
+        fstab.remove("UUID=abc")
+        self.assertNotIn("UUID=abc", self.read())
+        self.assertIn("UUID=other", self.read())
+
+    def test_new_error_restores_the_backup(self):
+        before = self.read()
+        self.bad = ("UUID=root", "UUID=abc")
+        with self.assertRaises(common.Abort) as e:
+            fstab.add("UUID=abc", "/mnt/pool", "btrfs", "noatime", "pool")
+        self.assertIn("/mnt/pool [E] unreachable on boot required source: UUID=abc", str(e.exception))
+        self.assertNotIn("UUID=root", str(e.exception))
+        self.assertEqual(self.read(), before)
+
+    def test_creates_the_mount_folder(self):
+        fstab.add("UUID=abc", "/mnt/pool", "btrfs", "noatime", "pool")
+        fstab.os.makedirs.assert_called_once_with("/mnt/pool", exist_ok=True)
+
+    def test_quoted_entry_is_recognised(self):
+        with open(self.path, "a") as f:
+            f.write('UUID="abc" /mnt/pool btrfs nofail 0 0\n')
+        self.assertEqual(fstab.target("UUID=abc"), "/mnt/pool")
+        fstab.remove("UUID=abc")
+        self.assertNotIn("abc", self.read())
 
     def test_add_remove(self):
         fstab.add("UUID=abc", "/mnt/pool", "btrfs", "noatime,compress=zstd:1", "pool", 30)

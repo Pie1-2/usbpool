@@ -134,7 +134,8 @@ G = {
     "forget": ("Forget pool",
         "Removes the pool from this list only. Nothing on the drives changes; Import brings it back."),
     "destroy": ("Destroy pool",
-        "Erases all connected drives of the pool so they can be reused. All files are lost."),
+        "Erases the pool from all of its connected drives so they can be reused. All files in it are lost. Other "
+        "partitions on those drives, if any, are kept."),
     "eject": ("Eject",
         "Unmounts the pool, stops it (mdadm), and powers the drives off so they can be unplugged safely."),
     "protect": ("Never offer this drive",

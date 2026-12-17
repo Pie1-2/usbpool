@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Safety
+- The helper refuses a drive that was replugged or swapped after you picked it, so a moved `/dev/sdX` name can
+  no longer lead to erasing the wrong drive (needs Linux 5.15 or newer).
+- Eject never detaches a drive that is still in use, and refuses while another partition of it is mounted.
+  It now reports drives that could not be powered off.
+- Destroy erases only the pool's own partitions, not everything else on the same drives.
+- Drives holding LUKS, LVM or ZFS are never erased, even when locked or inactive, and neither is any drive
+  another program has in use. Quoted `UUID="…"` entries in `/etc/fstab` are recognised.
+
+### Fixed
+- Pools mounted at a path with a space, or in several places, are recognised and unmounted completely.
+- "Mount at boot" could not be changed while another pool was unplugged, or before the pool's folder existed.
+
 ## 1.0.1 — 2026-12-07
 
 - Removed the upgrade path from the unreleased "usbpool-gui" prototype (old settings, config and pool-file
