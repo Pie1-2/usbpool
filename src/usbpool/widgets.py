@@ -244,7 +244,8 @@ class DriveCard(QFrame):
         slot_txt = f"slot {m['slot'] + 1}" if pool["type"] == "mdadm" and m.get("slot") is not None else \
             (f"pool ID {m['slot']}" if m.get("slot") is not None else None)
         if m.get("missing"):
-            self.sub.setText(f"{slot_txt or 'Drive'}: not connected")
+            self.sub.setText(f"{slot_txt or 'Drive'}: " + (f"plugged in again as {m['back']}, not in use yet"
+                                                            if m.get("back") else "not connected"))
         else:
             self.sub.setText("  ·  ".join(x for x in (CLASS_TEXT.get(cls), m.get("model"),
                                                       f"S/N {m['serial']}" if m.get("serial") else None) if x))
@@ -295,7 +296,7 @@ class DriveCard(QFrame):
             ev.append(f"{m['ev_bad']} error{'s' if m['ev_bad'] > 1 else ''}")
         if m.get("ev_warn"):
             ev.append(f"{m['ev_warn']} warning{'s' if m['ev_warn'] > 1 else ''}")
-        self.f_ev.setText((", ".join(ev) or "quiet") + " since boot"
+        self.f_ev.setText((", ".join(ev) or "quiet") + " " + m.get("ev_since", "since boot")
                           + (f" ({m['ev_earlier']} earlier)" if m.get("ev_earlier") else ""))
         self.b_rename.setEnabled(bool(m.get("sub") or m.get("serial")))
         live = pool["mounted"] or pool.get("md_open")

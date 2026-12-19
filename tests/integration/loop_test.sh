@@ -127,6 +127,30 @@ if [[ $SUITES == *" btrfs "* ]]; then
   [[ -z $(findmnt -rn -S "UUID=$ID") ]] || fail "still mounted somewhere"
   admin mount "$ID"
 
+  log "btrfs: unmount stops a running scrub"
+  head -c 300M /dev/urandom > "$M/more.bin"; sync
+  # Try to slow the scrub down so it is still running; some kernels ignore this for loop devices.
+  for f in /sys/fs/btrfs/"$ID"/devinfo/*/scrub_speed_max; do echo 1m > "$f" || true; done
+  admin check-start "$ID"
+  RUNNING=no
+  status "$ID" | field 'd["check"]["fields"].get("Status")' | grep -q running && RUNNING=yes
+  admin umount "$ID"
+  if [[ $RUNNING == yes ]]; then
+    grep -q "Stopped the running scrub" "$WORK/last.out" || fail "scrub was not stopped"
+  else
+    echo "(the scrub had already finished, so stopping it could not be tested here; the unit tests cover it)"
+  fi
+  [[ -z $(findmnt -rn -S "UUID=$ID") ]] || fail "still mounted after the scrub"
+  admin mount "$ID"; M=$(mnt_of "$ID")
+
+  log "btrfs: unmount names the program that keeps the pool busy"
+  ( cd "$M" && exec sleep 120 ) & HOLD=$!
+  sleep 0.5
+  if "$ADMIN" umount "$ID" 2>"$WORK/inuse.err"; then fail "unmounted a pool that is in use"; fi
+  grep -q "in use by sleep (pid $HOLD)" "$WORK/inuse.err" || { cat "$WORK/inuse.err"; fail "did not name the program"; }
+  kill "$HOLD"; wait "$HOLD" 2>/dev/null || true
+  [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
+
   log "btrfs: file-manager rule"
   SUB=$(status "$ID" | field 'd["devices"][0]["sub"]')
   admin merge "$ID" "$SUB"

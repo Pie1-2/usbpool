@@ -2,7 +2,7 @@
 """Turn raw facts (sysfs, lsblk, helper output) into one view model for any pool type.
 
 Pool model keys: id, type, label, mounted, mnt, fs_uuid, degraded, state, title, issues[(sev, text, action)],
-activity (text, pct|None, cancel_cmd|None), check_text, capacity/used/free/raw, level, level_text, failures,
+activity (text, pct|None, cancel_cmd|None), activity_kind, busy_text, check_text, capacity/used/free/raw, level, level_text, failures,
 layout (btrfs chunk sets) | None, diagram_level, members[...], file manager + fstab info.
 """
 import os
@@ -24,7 +24,9 @@ def gather_local(pool_id, pool_type, detected, P):
         fs_uuid = pool_id
         L = system.btrfs_local(fs_uuid)
         L["mnt"] = system.mounted_target(fs_uuid)
-        L["usage"] = system.btrfs_usage(L["mnt"]) if L["mnt"] else {}
+        # All drives unplugged while mounted: nothing can be read from it, so do not even ask.
+        L["stale"] = bool(L["mnt"] and L["devinfo"] and all(d["missing"] for d in L["devinfo"].values()))
+        L["usage"] = system.btrfs_usage(L["mnt"]) if L["mnt"] and not L["stale"] else {}
     else:
         md = det.get("md") or {}
         md_name = md.get("name") or (os.path.basename(os.path.realpath(P["md_dev"])) if (P or {}).get("md_dev") else None)
@@ -116,23 +118,36 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     if (P or {}).get("total_devices"):
         store.meta(pool_id)["total_devices"] = P["total_devices"]
 
+    extra = _plugged_back(ptype, pool_id, store, L, members, detected)
+
     # ------------------------------------------------------------ events, names, health
     our_devs = {m["dev"] for m in members.values() if m.get("dev")}
     our_ports = {m["port_id"] for m in members.values() if m.get("port_id")}
     md_name = L.get("md_name")
     pool_events = [e for e in events if e["devs"] & our_devs or e["ports"] & our_ports
                    or e["fsdev"] & our_devs or (md_name and md_name in e["fsdev"])]
+    # Resetting the error counters means "dealt with": what the kernel logged before no longer counts either.
+    reset = store.meta(pool_id).get("errors_reset") or 0
+    since = "since the counters were reset" if reset > system.boot_time() else "since boot"
+    serials = [m.get("serial") for m in members.values() if m.get("serial")]
     for i, m in enumerate(sorted(members.values(), key=lambda x: (x.get("slot") is None, x.get("slot") or 0))):
         store.remember(pool_id, m.get("sub"), m.get("serial"), m.get("slot"))
         cfg = store.drive(pool_id, m.get("sub"), m.get("serial"), m.get("slot"))
+        known = store.suggestion(m.get("serial")) if not cfg and m.get("sub") else {}
+        if known.get("name") and serials.count(m["serial"]) == 1:
+            # The name this drive had before, e.g. in this pool before it was forgotten and imported again.
+            store.set_drive(pool_id, m["sub"], m["serial"], known["name"], known.get("color") or "#8a8f98")
+            cfg = known
         m["name"] = cfg.get("name") or f"Drive {(m['slot'] + (1 if ptype == 'mdadm' else 0)) if m.get('slot') is not None else i + 1}"
         m["color"] = cfg.get("color") or "#8a8f98"
         mine = [e for e in pool_events if (m.get("dev") and m["dev"] in e["devs"])
                 or (m.get("port_id") and m["port_id"] in e["ports"])]
         # Health only looks at this boot, so a problem that was fixed does not linger for a week.
-        m["ev_bad"] = sum(1 for e in mine if e["sev"] == BAD and not e["earlier"])
-        m["ev_warn"] = sum(1 for e in mine if e["sev"] == WARN and not e["earlier"])
-        m["ev_earlier"] = sum(1 for e in mine if e["sev"] in (BAD, WARN) and e["earlier"])
+        old = [e["earlier"] or _event_time(e) <= reset for e in mine]
+        m["ev_bad"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] == BAD and not o)
+        m["ev_warn"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] == WARN and not o)
+        m["ev_earlier"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] in (BAD, WARN) and o)
+        m["ev_since"] = since
         m["health"], m["health_text"] = member_health(ptype, m, L["mounted"] or L.get("open"))
     member_list = sorted(members.values(), key=lambda x: (x.get("slot") is None, x.get("slot") or 0, x["key"]))
     for e in pool_events:
@@ -155,6 +170,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         level = ((P or {}).get("level") or L.get("level_hint") or "raid1").lower()
         meta_level = None
     n_present = len([m for m in member_list if not m.get("missing")])
+    stale = bool(member_list) and L["mounted"] and n_present == 0
     n_total = max(total or 0, len(member_list))
     failures = backends.failures_survived(ptype, level, n_total)
     info = backends.levels(ptype).get(level, {})
@@ -163,6 +179,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     pool = {"id": pool_id, "type": ptype, "label": store.label(pool_id), "mounted": L["mounted"],
             "mnt": L["mnt"] or (P or {}).get("mountpoint") or system.fstab_has(L["fs_uuid"]),
             "fs_uuid": L["fs_uuid"], "degraded": L["degraded_mount"], "issues": [], "activity": None,
+            "activity_kind": None, "stale": stale,
             "check_text": "", "check_running": False, "level": level, "meta_level": meta_level,
             "level_text": level_text, "failures": failures, "events": pool_events, "members": member_list,
             "layout": None, "writable": None, "n_present": n_present, "n_total": n_total,
@@ -206,12 +223,31 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
 
     # ------------------------------------------------------------ missing / degraded
     missing = [m for m in member_list if m.get("missing")]
+    back = [m for m in missing if m.get("back")]
     if not member_list:
         issue(OFF, "None of this pool's drives are connected. Plug them in.")
+    elif stale:
+        where = f"while it was mounted at {L['mnt']}"
+        if back or extra:
+            issue(BAD, f"All drives of this pool were unplugged {where}. They are plugged in again, but a mounted "
+                       "btrfs pool cannot take drives back. Remount the pool to use them again.",
+                  ("Remount", "remount"))
+        else:
+            issue(BAD, f"All drives of this pool were unplugged {where}, so its files cannot be reached. "
+                       "Unmount it, then plug the drives back in and mount it again.", ("Unmount", "umount"))
     elif missing or (total and n_present < total):
         k = max(len(missing), (total or 0) - n_present)
         lost = k > failures
-        if L["mounted"] or L.get("open"):
+        if L["mounted"] and (back or extra):
+            names = [m["name"] for m in back] or ["A drive of this pool"]
+            one = len(back) + extra == 1
+            issue(BAD, f"{_join(names)} {'is' if one else 'are'} plugged in again, but a mounted btrfs pool cannot "
+                       f"take {'a drive' if one else 'drives'} back. Remount the pool; a scrub then copies over "
+                       f"what {'it' if one else 'they'} missed in the meantime.", ("Remount", "remount"))
+            k -= len(back) + extra
+        if k <= 0:
+            pass
+        elif L["mounted"] or L.get("open"):
             issue(BAD, f"{k} drive{'s are' if k > 1 else ' is'} missing or failed, so the pool has "
                        + ("lost data" if lost else "less redundancy than it should")
                        + ". Reconnect it, or use Replace… on its card.")
@@ -223,7 +259,9 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     for m in member_list:
         if m.get("missing"):
             continue
-        if m["health"] == BAD:
+        if ptype == "btrfs" and io_errors(m) and m["health"] in (BAD, WARN):
+            _counter_issue(pool, store, m, issue)
+        elif m["health"] == BAD:
             issue(BAD, f"{m['name']}: {m['health_text']}. Run a "
                        + ("scrub" if ptype == "btrfs" else "check") + "; if errors keep growing, replace this drive.")
         elif m["health"] == WARN:
@@ -249,17 +287,34 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         title = {OK: "Healthy", WARN: "Needs attention", BAD: "Degraded" if missing else "Problem"}[worst]
         if not L["mounted"] and worst == BAD and missing:
             title = "Drives missing"
+        if stale:
+            title = "Drives unplugged"
     pool["state"], pool["title"] = state, title
+    if stale:           # whatever was running died with the drives; only an unmount is possible now
+        pool.update(activity=None, activity_kind=None, check_running=False)
+    pool["busy_text"] = busy_text(pool["activity"])
     issues.sort(key=lambda i: -SEV_RANK[i[0]])
     return pool
 
 
+def _event_time(e):
+    try:
+        return datetime.fromisoformat(e["ts"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return float("inf")         # unknown: treat as new
+
+
+def io_errors(m):
+    e = m.get("errors") or {}
+    return sum(e.get(k, 0) for k in ("write_errs", "read_errs", "flush_errs"))
+
+
 def member_health(ptype, m, live):
     if m.get("missing"):
-        return BAD, "Missing"
+        return BAD, "Plugged in again: remount the pool" if m.get("back") else "Missing"
     if ptype == "btrfs":
         e = m.get("errors") or {}
-        io = sum(e.get(k, 0) for k in ("write_errs", "read_errs", "flush_errs"))
+        io = io_errors(m)
         corrupt = e.get("corruption_errs", 0) + e.get("generation_errs", 0)
         if io:
             return BAD, f"{io} I/O error{'s' if io != 1 else ''}"
@@ -284,9 +339,76 @@ def member_health(ptype, m, live):
     return OK, "Healthy"
 
 
+def _join(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def busy_text(activity):
+    """Short form of a running activity for the badge and the pool list, e.g. "Scrub running · 42%"."""
+    if not activity:
+        return ""
+    text, pct, _ = activity
+    head = text.split(":", 1)[0]
+    short = text if head == "Running" else head
+    return short + (f" · {pct:.0f}%" if pct is not None else "")
+
+
+def _plugged_back(ptype, pool_id, store, L, members, detected):
+    """Mark missing members of a mounted btrfs pool whose drive is plugged in again (m["back"] = its path).
+    btrfs cannot take such a drive back while mounted; the pool has to be mounted again. Returns how many
+    more of the pool's drives are plugged in but could not be matched to a member."""
+    if ptype != "btrfs" or not L["mounted"]:
+        return 0
+    slots = store.meta(pool_id)["slots"]
+    present = {m.get("sub") for m in members.values() if not m.get("missing")}
+    plugged = {}
+    for d in (detected.get(pool_id) or {}).get("disks", []):
+        for n in system.walk(d):
+            if n.get("fstype") == "btrfs" and n.get("uuid") == pool_id:
+                sub = system.udev_props(n["path"]).get("ID_FS_UUID_SUB")
+                if sub and sub not in present:
+                    plugged[sub] = n["path"]
+    for m in members.values():
+        sub = m.get("sub") or slots.get(str(m.get("slot")))
+        if m.get("missing") and sub in plugged:
+            m["back"] = plugged.pop(sub)
+    return len(plugged)
+
+
+def scrub_record(pool):
+    """Each drive's I/O error count, noted when usbpool starts a scrub (see _counter_issue)."""
+    return {"since": time.time(), "io": {str(m["slot"]): io_errors(m) for m in pool["members"]
+                                         if m.get("slot") is not None}}
+
+
+def _counter_issue(pool, store, m, issue):
+    """btrfs keeps I/O error counts until they are reset, also across reboots: tell old ones from new ones.
+
+    Errors are old if they were counted before a scrub started, that scrub finished without errors it could not
+    repair, and none were added since. A scrub only repairs what went wrong before it started, so the counts
+    noted when it finishes are no proof: a drive pulled in the middle of it counted its errors meanwhile.
+    """
+    io = io_errors(m)
+    rec = store.meta(pool["id"]).get("scrub_io") or {}
+    before = (rec.get("io") or {}).get(str(m.get("slot")))
+    clean_since = pool.get("clean_scrub_started")
+    if before is not None and clean_since and clean_since >= rec.get("since", 0) - 60 and io <= before:
+        m["health"], m["health_text"] = WARN, f"{io} old I/O error{'s' if io != 1 else ''}"
+        issue(WARN, f"{m['name']}: {io} I/O error{'s' if io != 1 else ''} counted, but none since the last scrub, "
+                    "which finished without errors it could not repair. These are most likely from a time the drive "
+                    "was unplugged or badly connected. Reset the counters so that new errors stand out.",
+              ("Reset counters", "reset_stats"))
+        return
+    issue(BAD, f"{m['name']}: {m['health_text']}. The counters also keep old errors (for example from a time the "
+               "drive was unplugged) until they are reset. Run a scrub: it repairs what the drive missed. If it "
+               "finishes without errors it could not repair, reset the counters; if errors then come back, check "
+               "the drive's connection or replace it.",
+          None if pool["check_running"] else ("Scrub now", "check"))
+
+
 def _btrfs_checks(pool, store, L, P, issue, meta_level):
     lp = L.get("profiles") or {}
-    if L["mounted"]:
+    if L["mounted"] and not pool["stale"]:
         pool["writable"] = store.sync_file(pool["id"], L["mnt"])
         pool["profiles_text"] = "  ·  ".join(f"{k.capitalize()}: {', '.join(p.upper() for p in v) or '–'}"
                                              for k, v in lp.items())
@@ -312,11 +434,25 @@ def _btrfs_checks(pool, store, L, P, issue, meta_level):
         else:
             started = f.get("Scrub started", "?")
             summary = f.get("Error summary", "")
-            pool["check_text"] = (f"Last scrub: {started}, {status or '?'}"
-                                  + (f", {f['Duration']}" if f.get("Duration") else "")
-                                  + (f": {summary}" if summary else ""))
-            if summary and "no errors" not in summary:
-                issue(BAD, f"The last scrub found errors: {summary}")
+            uncorrectable = f.get("Uncorrectable", "")
+            if status == "running":
+                pool["check_text"] = f"Scrub running, started {started}."
+            else:
+                pool["check_text"] = (f"Last scrub: {started}, {status or '?'}"
+                                      + (f", {f['Duration']}" if f.get("Duration") else "")
+                                      + (f": {summary}" if summary else ""))
+            clean = "no errors" in summary or uncorrectable == "0"
+            if summary and not clean:
+                issue(BAD, (f"The last scrub found errors it could not repair: {summary} (uncorrectable: "
+                            f"{uncorrectable})") if uncorrectable else f"The last scrub found errors: {summary}")
+            elif summary and "no errors" not in summary and status != "running":
+                issue(OFF, f"The last scrub found and repaired errors ({summary}); every copy is good again.")
+            if status == "finished" and clean:
+                try:
+                    pool["clean_scrub_started"] = datetime.strptime(" ".join(started.split()),
+                                                                    "%a %b %d %H:%M:%S %Y").timestamp()
+                except ValueError:
+                    pass
             if status in ("aborted", "interrupted"):
                 issue(WARN, "The last scrub did not finish.", ("Scrub now", "check"))
             try:
@@ -333,22 +469,26 @@ def _btrfs_checks(pool, store, L, P, issue, meta_level):
             eta = f.get("Time left") or f.get("ETA") or ""
             pool["activity"] = ("Scrub running: " + " ".join(x for x in (prog, f"({eta} left)" if eta else "") if x),
                                 float(m.group(1)) if m else None, "check-cancel")
+            pool["activity_kind"] = "scrub"
     bal = (P or {}).get("balance")
     if bal and bal.get("running"):
         m = re.search(r"(\d+)% left", bal["raw"])
         line = next((ln for ln in bal["raw"].splitlines() if "chunks" in ln), "")
         pool["activity"] = (f"Rebalance running: {line.strip()}", 100 - int(m.group(1)) if m else None, "balance-cancel")
+        pool["activity_kind"] = "balance"
     rep = (P or {}).get("replace")
     if rep and "% done" in rep["raw"] and "finished" not in rep["raw"]:
         m = re.search(r"([\d.]+)% done", rep["raw"])
         pool["activity"] = (f"Replacing a drive: {rep['raw'].strip()}", float(m.group(1)) if m else None, None)
+        pool["activity_kind"] = "replace"
     op = L.get("exclusive_op", "none")
     if not pool["activity"] and op not in ("none", ""):
         pool["activity"] = (f"Running: {op}", None, None)
+        pool["activity_kind"] = "op"
 
 
 def _md_checks(pool, store, L, P, issue):
-    if L["mounted"]:
+    if L["mounted"] and not pool["stale"]:
         pool["writable"] = store.sync_file(pool["id"], L["mnt"])
         if pool["writable"] is False:
             issue(OFF, f"Drive names are only saved on this computer because you cannot write to {L['mnt']}.",
@@ -371,6 +511,7 @@ def _md_checks(pool, store, L, P, issue):
         pool["activity"] = (text + (f": {pct:.1f}%" if pct is not None else ""), pct,
                             "check-cancel" if act in ("check", "repair") else None)
         pool["check_running"] = act in ("check", "repair")
+        pool["activity_kind"] = f"md-{act}"
     meta = store.meta(pool["id"])
     last = meta.get("last_check")
     mism = L.get("mismatch_cnt")

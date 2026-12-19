@@ -750,7 +750,8 @@ class ImportDialog(QDialog):
             rc, out, err = system.run(["pkexec", STATUS_HELPER, "scan"], timeout=60)
             if rc == 0:
                 try:
-                    return [p for p in json.loads(out)["pools"] if not p.get("usb_problem")]
+                    # A pool whose drives were all unplugged while mounted is listed too, so it can be unmounted.
+                    return [p for p in json.loads(out)["pools"] if not p.get("usb_problem") or p.get("stale_mount")]
                 except (ValueError, KeyError):
                     pass
         res = []
@@ -778,7 +779,13 @@ class ImportDialog(QDialog):
             total = p.get("total_devices") or len(present)
             known = p["id"] in self.store.pools()
             kind = "btrfs" if p["type"] == "btrfs" else f"mdadm {(p.get('level') or '').upper()}"
-            state = f"mounted at {p['mounted_at']}" if p.get("mounted_at") else f"not mounted (would mount at {p['mountpoint']})"
+            if p.get("stale_mount"):
+                state = (f"still mounted at {p['mounted_at']}, but its drives were unplugged: import it, then "
+                         "unmount or remount it")
+            elif p.get("mounted_at"):
+                state = f"mounted at {p['mounted_at']}"
+            else:
+                state = f"not mounted (would mount at {p['mountpoint']})"
             text = (f"{p['label'] or '(no name)'}  ·  {kind}  ·  {len(present)} of {total} drives present  ·  "
                     f"{human(sum(d['size'] or 0 for d in present))} raw  ·  {state}\n    {p['id']}"
                     + ("   (already in your list)" if known else ""))
@@ -809,9 +816,10 @@ class ImportDialog(QDialog):
         else:
             self.mount.setText("Already mounted" if mounted else "Mount it now")
         fs_uuid = (p or {}).get("fs_uuid") or ((p or {}).get("id") if (p or {}).get("type") == "btrfs" else None)
-        self.fstab.setEnabled(bool(p) and not system.fstab_has(fs_uuid))
-        self.merge.setEnabled(bool(p) and not os.path.exists(f"/etc/udev/rules.d/90-usbpool-{p['id']}.rules")
-                              if p else False)
+        stale = bool(p and p.get("stale_mount"))      # nothing to set up until its drives are back
+        self.fstab.setEnabled(bool(p) and not stale and not system.fstab_has(fs_uuid))
+        self.merge.setEnabled(bool(p) and not stale
+                              and not os.path.exists(f"/etc/udev/rules.d/90-usbpool-{p['id']}.rules") if p else False)
 
 
 # ----------------------------------------------------------------------------- help windows

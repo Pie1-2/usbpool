@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Main window."""
+import html
 import json
 import os
 import re
@@ -55,6 +56,8 @@ class MainWindow(QMainWindow):
         self.status_proc = None
         self.journal_proc = None
         self.pool = None
+        self.pending = None         # (pool id, text, kind, since): an operation just started, not yet in the status
+        self.quiet_end = None       # (pool id, since): the user stopped the operation, so do not announce its end
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(icon("drive-multidisk", "drive-removable-media-usb"))
@@ -267,9 +270,11 @@ class MainWindow(QMainWindow):
         self.check_row.addWidget(self.check_lbl, 1)
         self.check_row.addWidget(self.check_info)
         og.addLayout(self.check_row, 3, 0)
-        self.act_box = QWidget()
+        self.act_box = QFrame(objectName="activity")
+        self.act_box.setStyleSheet("#activity { border-left: 4px solid #3b7ddd; border-radius: 4px; "
+                                   "background: rgba(59,125,221,40); }")
         al = QHBoxLayout(self.act_box)
-        al.setContentsMargins(0, 6, 0, 0)
+        al.setContentsMargins(8, 6, 8, 6)
         self.act_lbl = QLabel()
         self.act_lbl.setWordWrap(True)
         self.act_bar = bar()
@@ -369,6 +374,8 @@ class MainWindow(QMainWindow):
         if pid != self.pid:
             self.refresh_priv()
             return
+        before = self.pool if self.pool and self.pool["id"] == pid and not self.pool.get("activity_pending") else None
+        ended = before.get("activity_kind") if before else None
         if code == 0:
             try:
                 P = json.loads(out)
@@ -386,7 +393,42 @@ class MainWindow(QMainWindow):
         else:
             self.log_line(f"The status helper failed ({code}): {err}")
         self.refresh_local()
+        if ended and code == 0 and self.P and self.pool and self.pool["id"] == pid and not self.pool.get("activity"):
+            self.activity_ended(pid, ended)
         self.priv_timer.start(3000 if self.busy() else 30000)
+
+    def expect(self, pid, text, kind):
+        """An operation was started; show it at once, before the status helper can see it."""
+        self.pending = (pid, text, kind, time.monotonic())
+
+    def apply_pending(self, pool):
+        if not self.pending or self.pending[0] != pool["id"]:
+            return
+        _, text, kind, since = self.pending
+        if pool["activity"] or time.monotonic() - since > 20:
+            self.pending = None
+            return
+        pool.update(activity=(text, None, None), activity_kind=kind, activity_pending=True,
+                    busy_text=model.busy_text((text, None, None)))
+        if kind in ("scrub", "md-check", "md-repair"):
+            pool["check_running"] = True
+
+    def activity_ended(self, pid, kind):
+        what = {"scrub": "The scrub", "balance": "The rebalance", "replace": "The drive replacement",
+                "md-check": "The check", "md-repair": "The repair", "md-resync": "The resync",
+                "md-recover": "The rebuild", "md-reshape": "The reshape"}.get(kind, "The running operation")
+        detail = self.pool.get("check_text", "") if kind in ("scrub", "md-check", "md-repair") else ""
+        text = f"{what} on “{self.store.label(pid)}” has ended."
+        self.log_line(f"{text} {detail}".strip())
+        quiet, self.quiet_end = self.quiet_end, None
+        if quiet and quiet[0] == pid and time.monotonic() - quiet[1] < 120:
+            return
+        if self.pool.get("stale"):          # the drives were pulled; the pool's own message says what to do
+            return
+        box = QMessageBox(QMessageBox.Icon.Information, APP_NAME, f"{text}\n\n{detail}".strip(), parent=self)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.show()
 
     def refresh_journal(self):
         if self.journal_proc is not None:
@@ -429,7 +471,7 @@ class MainWindow(QMainWindow):
             it = self.pool_list.item(i)
             pid = it.data(Qt.ItemDataRole.UserRole)
             if pid == self.pid and self.pool:
-                sev, text = self.pool["state"], self.pool["title"]
+                sev, text = self.pool["state"], self.pool.get("busy_text") or self.pool["title"]
             else:
                 sev, text = self.quick_status(pid)
             it.setText(f"{self.store.label(pid)}\n{self.store.type(pid)} · {text}")
@@ -445,6 +487,7 @@ class MainWindow(QMainWindow):
         self.m_create.setEnabled(self.helpers_ok and not busy_admin)
         if not self.pid or self.pid not in self.store.pools():
             self.stack.setCurrentIndex(0)
+            self.setWindowTitle(APP_NAME)
             self.pool = None
             self.render_sidebar()
             return
@@ -452,11 +495,13 @@ class MainWindow(QMainWindow):
         if self.L is None:
             return
         pool = model.build(self.pid, self.store, self.L, self.P, self.events, self.blk, self.detected, self.helpers_ok)
+        self.apply_pending(pool)
         self.pool = pool
         self.render_sidebar()
         btrfs = pool["type"] == "btrfs"
         mounted = pool["mounted"]
-        live = mounted or bool(pool.get("md_open"))
+        # A pool whose drives were all unplugged is mounted, but nothing can be done with it except unmounting.
+        live = (mounted or bool(pool.get("md_open"))) and not pool["stale"]
         can_admin = self.helpers_ok and not busy_admin
         members = pool["members"]
         n = pool["n_present"]
@@ -472,7 +517,9 @@ class MainWindow(QMainWindow):
         sub.append(f"{'btrfs' if btrfs else 'mdadm + ' + (pool.get('fstype') or '?')}")
         self.subtitle.setText("  ·  ".join(sub))
         self.subtitle.setToolTip(f"Pool id: {pool['id']}")
-        set_badge(self.state_badge, pool["title"], pool["state"])
+        busy_text = pool.get("busy_text")
+        set_badge(self.state_badge, pool["title"] + (f"  ·  {busy_text}" if busy_text else ""), pool["state"])
+        self.setWindowTitle(f"{APP_NAME} — {busy_text}" if busy_text else APP_NAME)
 
         cap, used, free = pool.get("capacity"), pool.get("used"), pool.get("free")
         if cap:
@@ -487,7 +534,8 @@ class MainWindow(QMainWindow):
         missing = any(m.get("missing") for m in members) or n < (pool["n_total"] or n)
         info = [f"{n} drive{'s' if n != 1 else ''} · raw {system.human(pool.get('raw'))}", pool["level_text"],
                 (f"survives losing {f} drive{'s' if f != 1 else ''}" if f else "not redundant")
-                if not missing else "REDUCED redundancy right now: a drive is missing"]
+                if not missing else "all drives were unplugged" if pool["stale"]
+                else "REDUCED redundancy right now: a drive is missing"]
         if pool.get("profiles_text") and btrfs:
             info.append(pool["profiles_text"])
         self.info_lbl.setText("  ·  ".join(info))
@@ -499,7 +547,8 @@ class MainWindow(QMainWindow):
         self.act_box.setVisible(bool(act))
         if act:
             label, pct, cancel = act
-            self.act_lbl.setText(label)
+            self.act_lbl.setText(f"<b>{html.escape(label)}</b><br>Keep all of the pool's drives plugged in until "
+                                 "this has finished.")
             if pct is None:
                 self.act_bar.setRange(0, 0)
             else:
@@ -523,7 +572,8 @@ class MainWindow(QMainWindow):
         self.b_eject.setEnabled(can_admin and n > 0)
         self.b_check.setText("Scrub now" if btrfs else "Check now")
         tip(self.b_check, "scrub" if btrfs else "md.check")
-        self.b_check.setEnabled((mounted if btrfs else live) and can_admin and not pool["check_running"] and not act)
+        self.b_check.setEnabled((mounted and live if btrfs else live) and can_admin and not pool["check_running"]
+                                and not act)
         self.build_maint_menu(pool, can_admin, live, act)
         self.b_add.setEnabled(live and can_admin and not act)
         self.add_card.setEnabled(live and can_admin and not act)
@@ -711,12 +761,15 @@ class MainWindow(QMainWindow):
     def issue_action(self, key):
         {"soft_balance": self.soft_balance, "check": lambda: self.start_check(False),
          "repair": lambda: self.start_check(True), "take_ownership": self.take_ownership,
-         "fix_merge": self.fix_merge, "grow_fs": self.grow_fs, "mount_degraded": self.mount_degraded}[key]()
+         "fix_merge": self.fix_merge, "grow_fs": self.grow_fs, "mount_degraded": self.mount_degraded,
+         "remount": self.remount, "umount": self.toggle_mount, "reset_stats": self.reset_stats}[key]()
 
     def toggle_mount(self):
         pid, label = self.pid, self.store.label(self.pid)
         if not (self.L and self.L["mounted"]):
             self.admin(["mount", pid], "Mounting")
+            return
+        if not self.ok_to_stop("Unmount"):
             return
         if not self.pool["fstab"]:
             self.admin(["umount", pid], "Unmounting")
@@ -740,6 +793,8 @@ class MainWindow(QMainWindow):
             self.admin(["mount-degraded", self.pid], "Mounting degraded")
 
     def eject(self):
+        if not self.ok_to_stop("Eject"):
+            return
         if self.confirm("Eject", f"Unmount “{self.pool['label']}”"
                         + (", stop the array" if self.pool["type"] == "mdadm" else "")
                         + " and power off its drives so they can be unplugged?"):
@@ -753,27 +808,41 @@ class MainWindow(QMainWindow):
             return
         pid = self.pid
 
+        record = model.scrub_record(self.pool) if btrfs else None      # error counts before the scrub
+
         def done(_o):
-            if not btrfs:
+            if btrfs:
+                self.store.meta(pid)["scrub_io"] = record
+            else:
                 self.store.meta(pid)["last_check"] = time.time()
-                self.store.save()
+            self.store.save()
+            self.expect(pid, "Starting the " + ("scrub" if btrfs else "repair" if repair else "check") + "…",
+                        "scrub" if btrfs else "md-repair" if repair else "md-check")
         self.admin(["repair-start" if repair else "check-start", pid],
                    "Starting " + ("repair" if repair else "scrub" if btrfs else "check"), on_success=done)
 
     def soft_balance(self):
-        p = self.pool
-        self.admin(["balance", self.pid, "soft", p["level"], p["meta_level"] or "raid1"], "Restoring redundancy")
+        p, pid = self.pool, self.pid
+        self.admin(["balance", pid, "soft", p["level"], p["meta_level"] or "raid1"], "Restoring redundancy",
+                   on_success=lambda _o: self.expect(pid, "Starting the rebalance…", "balance"))
 
     def full_balance(self):
         if self.confirm("Full rebalance", "Rewrite all data so it is spread evenly over the drives?\n\nOn slow "
                         "USB drives this takes about as long as copying everything in the pool twice. The pool "
                         "stays usable, and you can cancel it at any time."):
-            self.admin(["balance", self.pid, "full"], "Starting full rebalance")
+            pid = self.pid
+            self.admin(["balance", pid, "full"], "Starting full rebalance",
+                       on_success=lambda _o: self.expect(pid, "Starting the rebalance…", "balance"))
 
     def reset_stats(self):
         if self.confirm("Reset error counters", "Set every drive's error counters back to zero?\n\nDo this after "
                         "fixing a problem (for example a loose cable) so that new errors stand out."):
-            self.admin(["reset-stats", self.pid], "Resetting error counters")
+            pid = self.pid
+
+            def done(_o):
+                self.store.meta(pid)["errors_reset"] = time.time()
+                self.store.save()
+            self.admin(["reset-stats", pid], "Resetting error counters", on_success=done)
 
     def grow_fs(self):
         self.admin(["grow-fs", self.pid], "Growing the filesystem")
@@ -786,10 +855,61 @@ class MainWindow(QMainWindow):
 
     def cancel_activity(self):
         cmd = self.act_cancel.property("cmd")
+        self.quiet_end = (self.pid, time.monotonic())
         if cmd == "balance-cancel":
             self.admin(["balance", self.pid, "cancel"], "Cancelling the rebalance")
         elif cmd:
             self.admin([cmd, self.pid], "Cancelling")
+
+    def ok_to_stop(self, action):
+        """Unmounting stops a running scrub or check and pauses a rebalance; other operations must finish first."""
+        kind = (self.pool or {}).get("activity_kind")
+        if not kind:
+            return True
+        text = self.pool["activity"][0]
+        if kind in ("scrub", "md-check", "md-repair"):
+            effect = ("It stops, and you can start it again later. Until it has run to the end, not every copy "
+                      "has been checked.")
+        elif kind == "balance":
+            effect = "It pauses and continues the next time the pool is mounted."
+        elif kind.startswith("md-"):
+            effect = "It is interrupted and continues the next time the array is started."
+        else:
+            QMessageBox.information(self, action, f"{text}\n\nWait until it has finished, then try again.")
+            return False
+        if not self.confirm(action, f"{text}\n\n{action} anyway? {effect}"):
+            return False
+        self.quiet_end = (self.pid, time.monotonic())
+        return True
+
+    def run_steps(self, steps, on_done=None):
+        """Run admin actions one after another; stop at the first that fails."""
+        def next_step(_o=None):
+            if steps:
+                args, desc = steps.pop(0)
+                self.admin(args, desc, on_success=next_step)
+            elif on_done:
+                on_done()
+        next_step()
+
+    def remount(self):
+        """btrfs cannot take back a drive that was unplugged while mounted: mount the pool again, then scrub."""
+        pid, label = self.pid, self.pool["label"]
+        if not self.confirm("Remount", f"Unmount “{label}” and mount it again, so that btrfs uses the drives that "
+                            "were plugged in again?\n\nA scrub starts right after. It copies over everything those "
+                            "drives missed while they were away. Keep all drives plugged in until it has finished."):
+            return
+        if not self.ok_to_stop("Remount"):
+            return
+        self.quiet_end = (pid, time.monotonic())
+        record = model.scrub_record(self.pool)             # error counts before the scrub
+
+        def scrubbing():
+            self.store.meta(pid)["scrub_io"] = record
+            self.store.save()
+            self.expect(pid, "Starting the scrub…", "scrub")
+        self.run_steps([(["umount", pid], "Unmounting"), (["mount", pid], "Mounting again"),
+                        (["check-start", pid], "Starting scrub")], on_done=scrubbing)
 
     def toggle_fstab(self):
         if self.pool["fstab"]:
@@ -823,26 +943,36 @@ class MainWindow(QMainWindow):
 
     def forget_pool(self):
         pid, label = self.pid, self.store.label(self.pid)
+        steps = []
 
-        def forget(_o=None):
+        def forget():
             self.store.forget(pid)
             self.log_line(f"Forgot pool “{label}”.")
             self.select_pool(self.store.data.get("selected"))
 
-        intro = (f"Remove “{label}” from the list?\n\nNothing on the drives is changed and the pool stays mounted "
-                 "if it is. You can bring it back with Import pool.")
-        if not self.pool["fstab"]:
-            if self.confirm("Forget pool", intro):
-                forget()
+        intro = (f"Remove “{label}” from the list?\n\nNothing on the drives is changed. You can bring it back "
+                 "with Import pool.")
+        if self.pool["mounted"] or self.pool.get("md_open"):
+            unmount = self.ask_three("Forget pool", intro + f"\n\nIt is mounted at {self.pool['mnt'] or '?'}. "
+                                     "Unmount it too? Then its drives can be unplugged safely. If it stays mounted, "
+                                     f"it keeps working, but {APP_NAME} no longer shows it.",
+                                     "Unmount and forget", "Forget only")
+            if unmount is None or (unmount and not self.ok_to_stop("Unmount")):
+                return
+            if unmount:
+                steps.append((["umount", pid], "Unmounting"))
+            intro = ""
+        if self.pool["fstab"]:
+            remove = self.ask_three("Forget pool", (intro + "\n\n" if intro else "") + f"“{label}” is set to mount "
+                                    "automatically at boot. Remove that too?",
+                                    "Stop mounting at boot", "Keep mounting at boot")
+            if remove is None:
+                return
+            if remove:
+                steps.append((["fstab-remove", pid], "Removing the pool from /etc/fstab"))
+        elif intro and not self.confirm("Forget pool", intro):
             return
-        remove = self.ask_three("Forget pool", intro + "\n\nThis pool is also set to mount automatically at boot. "
-                                "Remove that too?", "Forget and stop mounting at boot", "Forget only")
-        if remove is None:
-            return
-        if remove:
-            self.admin(["fstab-remove", pid], "Removing the pool from /etc/fstab", on_success=forget)
-        else:
-            forget()
+        self.run_steps(steps, on_done=forget)
 
     def destroy_pool(self):
         label = self.store.label(self.pid)
@@ -906,8 +1036,13 @@ class MainWindow(QMainWindow):
             old = str(m["slot"])
         else:
             old = m.get("path") or "missing"
+        kind = "replace" if self.pool["type"] == "btrfs" else "md-recover"
+
+        def started(_o):
+            self.name_new_drive(pid, d["path"], d.get("serial"), name, color)
+            self.expect(pid, "Starting the replacement…", kind)
         self.admin(["replace", pid, old, dialogs.dev_arg(c)], f"Replacing {m['name']} with {d['path']}",
-                   on_success=lambda _o: self.name_new_drive(pid, d["path"], d.get("serial"), name, color))
+                   on_success=started)
 
     def rename_drive(self, m):
         dlg = dialogs.RenameDialog(self, m)
@@ -995,11 +1130,7 @@ class MainWindow(QMainWindow):
             else:
                 steps.append((["merge", pid], "Showing the pool as one drive in file managers"))
 
-        def next_step(_o=None):
-            if steps:
-                args, desc = steps.pop(0)
-                self.admin(args, desc, on_success=next_step)
-        next_step()
+        self.run_steps(steps)
 
     def copy_diagnostics(self):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)

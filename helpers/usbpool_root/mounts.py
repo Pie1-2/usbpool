@@ -1,25 +1,72 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Where pools are mounted, or should be."""
+import fcntl
 import json
 import os
 import re
+import time
+import uuid
 
 from . import fstab
-from .common import capture, chown_to_user, die, run
+from .common import UUID_RE, capture, chown_to_user, die, run
 
 
 SAFE_PATH = r"/[\w./-]+"
+BTRFS_IOC_FS_INFO = 0x8400941f      # _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args): 1024 bytes, fsid at 16
+
+
+def btrfs_fsid(path):
+    """The id of the btrfs filesystem mounted at path, asked from the filesystem itself."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(1024)
+        fcntl.ioctl(fd, BTRFS_IOC_FS_INFO, buf)
+        return str(uuid.UUID(bytes=bytes(buf[16:32])))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def mounted_btrfs_ids():
+    """Every mounted btrfs filesystem has a folder in /sys/fs/btrfs."""
+    try:
+        return {d for d in os.listdir("/sys/fs/btrfs") if UUID_RE.fullmatch(d)}
+    except OSError:
+        return set()
+
+
+def mount_table():
+    """[(target, filesystem UUID or None)] for every mount, in mount order.
+
+    When all drives of a btrfs pool were unplugged while it was mounted, findmnt no longer knows its UUID
+    (the source shows as "<missing disk>"). Ask the filesystem, or failing that, if only one mounted btrfs is
+    unaccounted for, it is that one.
+    """
+    rc, out, _ = capture("findmnt", "-J", "-l", "-o", "TARGET,UUID,FSTYPE")      # JSON: paths may contain spaces
+    try:
+        rows = [[m["target"], m.get("uuid"), m.get("fstype")] for m in json.loads(out)["filesystems"]]
+    except (ValueError, KeyError, TypeError):
+        return []
+    unknown = [r for r in rows if not r[1] and r[2] == "btrfs"]
+    for r in unknown:
+        r[1] = btrfs_fsid(r[0])
+    if any(not r[1] for r in unknown):
+        unclaimed = mounted_btrfs_ids() - {r[1] for r in rows if r[1]}
+        if len(unclaimed) == 1:
+            for r in unknown:
+                r[1] = r[1] or next(iter(unclaimed))
+    return [(r[0], r[1]) for r in rows]
 
 
 def mounted_targets(fs_uuid):
     """Every place the filesystem is mounted, in mount order."""
     if not fs_uuid:
         return []
-    rc, out, _ = capture("findmnt", "-J", "-l", "-o", "TARGET,UUID")      # JSON: paths may contain spaces
-    try:
-        return [m["target"] for m in json.loads(out)["filesystems"] if m.get("uuid") == fs_uuid]
-    except (ValueError, KeyError):
-        return []
+    return [t for t, u in mount_table() if u == fs_uuid]
 
 
 def mounted_target(fs_uuid):
@@ -65,4 +112,60 @@ def mount(source, mnt, fstype, opts, give_to_user=False):
 def umount_all(fs_uuid):
     """Unmount the filesystem everywhere, newest mount first (it may be nested in an older one)."""
     for mnt in reversed(mounted_targets(fs_uuid)):
-        run("umount", mnt)
+        umount(mnt)
+
+
+def umount(mnt, tries=5):
+    """Unmount; while busy, wait a little (a stopped scrub takes a moment to let go), then say who uses it."""
+    print(f"$ umount {mnt}", flush=True)
+    err = ""
+    for i in range(tries):
+        rc, out, err = capture("umount", mnt)
+        if rc == 0:
+            return
+        if "busy" not in (out + err).lower():
+            break
+        if i < tries - 1:
+            time.sleep(1)
+    users = mount_users(mnt)
+    if users:
+        die(f"{mnt} is still in use by {', '.join(users)}. Close those programs (in a terminal, leave that "
+            "folder) and try again")
+    die(f"{mnt} could not be unmounted: {err.strip() or 'umount failed'}")
+
+
+def _inside(path, mnt):
+    return path == mnt or path.startswith(mnt.rstrip("/") + "/")
+
+
+def mount_users(mnt, proc="/proc"):
+    """'name (pid N)' for every process with its working folder or an open file under mnt."""
+    users = []
+    try:
+        pids = sorted((p for p in os.listdir(proc) if p.isdigit()), key=int)
+    except OSError:
+        return users
+    for pid in pids:
+        base = os.path.join(proc, pid)
+        links = []
+        for name in ("cwd", "root"):
+            try:
+                links.append(os.readlink(os.path.join(base, name)))
+            except OSError:
+                pass
+        try:
+            for fd in os.listdir(os.path.join(base, "fd")):
+                try:
+                    links.append(os.readlink(os.path.join(base, "fd", fd)))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        if any(_inside(x, mnt) for x in links):
+            try:
+                with open(os.path.join(base, "comm")) as f:
+                    name = f.read().strip()
+            except OSError:
+                name = "?"
+            users.append(f"{name} (pid {pid})")
+    return users

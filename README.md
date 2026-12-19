@@ -147,7 +147,18 @@ Replug the drive (or reboot). Its card in usbpool should now show `usb-storage`.
   drive in and press Mount. To reach the data without it, use **Mount degraded**, then **Replace…** the
   missing drive.
 - **Error counters are not zero:** run a scrub or check. If the numbers keep growing, look at *Kernel events*.
-  USB resets point to the cable, port or power. Media errors point to the drive.
+  USB resets point to the cable, port or power. Media errors point to the drive. The counters keep old errors
+  until they are reset: a drive that was unplugged while in use counts every write it missed. After a clean
+  scrub, the app offers to reset them.
+- **A drive was unplugged while the pool was mounted and is back now:** btrfs cannot take it back while the
+  pool stays mounted. Press **Remount** in the message the app shows. It mounts the pool again and starts a
+  scrub that copies over what the drive missed.
+- **All drives were unplugged while the pool was mounted:** the pool stays mounted with nothing behind it, and
+  its drives cannot be used again until it is unmounted. The app shows "Drives unplugged" with **Unmount** (or
+  **Remount** once the drives are back). Import also lists such a pool if you had forgotten it.
+- **The file manager cannot unmount the pool** ("target is busy"): usually a scrub or rebalance is running, or
+  a program has a file or folder open on the pool. Use **Unmount** or **Eject** in usbpool instead. It stops a
+  running scrub (after asking) and tells you which programs are still using the pool.
 - **Bug reports:** use *Help → Copy diagnostics*. It collects versions, `lsusb -t`, `lsblk`, mdstat and recent
   kernel events, with serial numbers and UUIDs replaced by placeholders. Read it before posting.
 

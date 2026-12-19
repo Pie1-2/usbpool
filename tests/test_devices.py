@@ -63,7 +63,8 @@ class Base(unittest.TestCase):
                 (devices, "open_unused", self.open_unused),
                 (devices.os, "close", lambda fd: self.held.remove(fd) if isinstance(fd, str) else REAL_CLOSE(fd)),
                 (mounts, "capture", lambda *a, **k: (1, "", "")),
-                (devices.time, "sleep", lambda s: None),
+                (btrfs, "capture", lambda *a, **k: (1, "", "")),
+                (devices.time, "sleep", lambda s: None), (mounts.time, "sleep", lambda s: None),
                 (devices.os.path, "exists", lambda p: p in self.disks)):
             p = mock.patch.object(target, name, new)
             p.start()
@@ -274,12 +275,18 @@ class Eject(Base):
         self.targets = ["/run/media/k/My Pool", "/srv/sub"]
         findmnt = json.dumps({"filesystems": [{"target": "/", "uuid": "root"}]
                               + [{"target": t, "uuid": U} for t in self.targets]})
-        p = mock.patch.object(mounts, "capture", lambda *a, **k: (0, findmnt, ""))
+        p = mock.patch.object(mounts, "capture", lambda *a, **k: self.mount_cmd(findmnt, *a))
         p.start()
         self.addCleanup(p.stop)
         self.disks["/dev/sdz"] = node(fstype="btrfs", uuid=U, mountpoints=self.targets)
         self.pool = {"id": U, "fs_uuid": U, "mounted_at": self.targets[0],
                      "devices": [{"path": "/dev/sdz", "missing": False}]}
+
+    def mount_cmd(self, findmnt, *args):
+        if args[0] == "findmnt":
+            return 0, findmnt, ""
+        self.commands.append(args)
+        return self.run_rc.get(args[0], 0), "", ""
 
     def test_mount_with_space_is_found(self):
         self.assertEqual(mounts.mounted_target(U), "/run/media/k/My Pool")
