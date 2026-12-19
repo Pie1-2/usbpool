@@ -9,6 +9,8 @@ Every argument is validated here, independently of the GUI.
   create mdadm LABEL LEVEL FILESYSTEM FSTAB(yes|no) DEV...
   destroy ID LABEL
   mount ID | mount-degraded ID | umount ID | eject ID
+                 (umount and eject stop a running scrub and pause a rebalance first;
+                  umount also works when all of the pool's drives were unplugged while it was mounted)
   fstab-add ID | fstab-remove ID
   merge ID [MEMBER_UUID] | unmerge ID          (show as one drive in file managers)
   take-ownership ID
@@ -199,13 +201,16 @@ def main():
         fstab.remove(spec)
         return
 
+    if cmd == "umount" and not rest:
+        mod, pool = pools.find(pool_id, conf, allow_stale=True)
+        mod.unmount(pool)
+        return
+
     mod, pool = pools.find(pool_id, conf)
     if cmd == "mount" and not rest:
         mod.mount(conf, pool)
     elif cmd == "mount-degraded" and not rest:
         mod.mount(conf, pool, degraded=True)
-    elif cmd == "umount" and not rest:
-        mod.unmount(pool)
     elif cmd == "eject" and not rest:
         cmd_eject(mod, pool)
     elif cmd == "fstab-add" and not rest:

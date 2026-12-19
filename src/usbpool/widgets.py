@@ -244,7 +244,8 @@ class DriveCard(QFrame):
         slot_txt = f"slot {m['slot'] + 1}" if pool["type"] == "mdadm" and m.get("slot") is not None else \
             (f"pool ID {m['slot']}" if m.get("slot") is not None else None)
         if m.get("missing"):
-            self.sub.setText(f"{slot_txt or 'Drive'}: not connected")
+            self.sub.setText(f"{slot_txt or 'Drive'}: " + (f"plugged in again as {m['back']}, not in use yet"
+                                                            if m.get("back") else "not connected"))
         else:
             self.sub.setText("  ·  ".join(x for x in (CLASS_TEXT.get(cls), m.get("model"),
                                                       f"S/N {m['serial']}" if m.get("serial") else None) if x))

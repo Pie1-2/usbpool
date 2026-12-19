@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Unprivileged readers: lsblk, udev, sysfs, findmnt, fstab, kernel journal, tool availability."""
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import time
+import uuid
 
 from .config import SYS_CONF
 
@@ -211,14 +213,61 @@ def fstab_has(fs_uuid):
     return None
 
 
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+BTRFS_IOC_FS_INFO = 0x8400941f      # _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args): 1024 bytes, fsid at 16
+
+
+def btrfs_fsid(path):
+    """The id of the btrfs filesystem mounted at path, asked from the filesystem itself (no root needed)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(1024)
+        fcntl.ioctl(fd, BTRFS_IOC_FS_INFO, buf)
+        return str(uuid.UUID(bytes=bytes(buf[16:32])))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def mounted_btrfs_ids():
+    """Every mounted btrfs filesystem has a folder in /sys/fs/btrfs."""
+    try:
+        return {d for d in os.listdir("/sys/fs/btrfs") if UUID_RE.fullmatch(d)}
+    except OSError:
+        return set()
+
+
+def mount_table():
+    """[(target, filesystem UUID or None)] for every mount, in mount order.
+
+    When all drives of a btrfs pool were unplugged while it was mounted, findmnt no longer knows its UUID
+    (the source shows as "<missing disk>"). Ask the filesystem, or failing that, if only one mounted btrfs is
+    unaccounted for, it is that one. Same logic as the root helper's mounts.mount_table.
+    """
+    rc, out, _ = run(["findmnt", "-J", "-l", "-o", "TARGET,UUID,FSTYPE"])      # JSON: paths may contain spaces
+    try:
+        rows = [[m["target"], m.get("uuid"), m.get("fstype")] for m in json.loads(out)["filesystems"]]
+    except (ValueError, KeyError, TypeError):
+        return []
+    unknown = [r for r in rows if not r[1] and r[2] == "btrfs"]
+    for r in unknown:
+        r[1] = btrfs_fsid(r[0])
+    if any(not r[1] for r in unknown):
+        unclaimed = mounted_btrfs_ids() - {r[1] for r in rows if r[1]}
+        if len(unclaimed) == 1:
+            for r in unknown:
+                r[1] = r[1] or next(iter(unclaimed))
+    return [(r[0], r[1]) for r in rows]
+
+
 def mounted_target(fs_uuid):
     if not fs_uuid:
         return None
-    rc, out, _ = run(["findmnt", "-J", "-l", "-o", "TARGET,UUID"])        # JSON: paths may contain spaces
-    try:
-        return next((m["target"] for m in json.loads(out)["filesystems"] if m.get("uuid") == fs_uuid), None)
-    except (ValueError, KeyError):
-        return None
+    return next((t for t, u in mount_table() if u == fs_uuid), None)
 
 
 def mount_source(mnt):

@@ -218,12 +218,36 @@ def create(conf, label, opts, disks):
 def mount(conf, pool, degraded=False):
     if pool["mounted_at"]:
         die(f"already mounted at {pool['mounted_at']}")
+    # A drive unplugged while mounted stays registered under its old name (e.g. sdd while it is now sdg);
+    # forget such stale entries, then register the drives that are really there.
+    run("btrfs", "device", "scan", "--forget", check=False)
     run("btrfs", "device", "scan", check=False)
     mounts.mount(f"UUID={pool['id']}", pool["mountpoint"], "btrfs", mount_opts(conf, degraded=degraded))
 
 
+def scrub_running(mnt):
+    rc, so, _ = capture("btrfs", "scrub", "status", mnt)
+    return rc == 0 and kv(so).get("Status", "").lower() == "running"
+
+
+def stop_activity(pool):
+    """A running scrub or rebalance keeps the pool busy, so it cannot be unmounted: stop the scrub (it can
+    simply be started again) and pause the rebalance (btrfs continues it at the next mount)."""
+    mnt = pool["mounted_at"]
+    op = busy(pool) or ""
+    if op and not op.startswith("balance"):
+        die(f"a {op} is running on this pool; wait for it to finish before unmounting")
+    if op == "balance":
+        run("btrfs", "balance", "pause", mnt, check=False)
+        print("Paused the rebalance; it continues when the pool is mounted again.", flush=True)
+    if scrub_running(mnt):
+        run("btrfs", "scrub", "cancel", mnt, check=False)
+        print("Stopped the running scrub; start it again when convenient.", flush=True)
+
+
 def unmount(pool):
     require_mounted(pool)
+    stop_activity(pool)
     mounts.umount_all(pool["fs_uuid"])
 
 

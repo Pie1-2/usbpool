@@ -82,7 +82,10 @@ G = {
         "<b>further failure may lose data</b>. Mount degraded only to rescue or to replace the missing drive."),
     "scrub": ("Scrub (btrfs)",
         "Reads every block on every drive, checks it against its checksum and <b>repairs bad copies from a "
-        "good one</b>. Run it now and then (e.g. monthly) and after any USB trouble. The pool stays usable."),
+        "good one</b>. Run it now and then (e.g. monthly) and after any USB trouble. The pool stays usable, "
+        "but <b>keep all drives plugged in until it has finished</b>: the pool cannot be unmounted while it "
+        "runs, so Unmount and Eject stop it first. It shows as a blue bar, in the status badge and in the "
+        "window title, and a message appears when it has ended."),
     "md.check": ("Check (mdadm)",
         "Reads all drives and compares copies/parity. Reports a <b>mismatch count</b>; it cannot know which "
         "side is right. <b>Repair</b> rewrites mismatches from the first copy/parity."),
@@ -99,7 +102,14 @@ G = {
         "Counted by the kernel and kept across reboots. <b>write/read/flush</b>: the drive failed an I/O "
         "request (bad flash, loose cable, power). <b>corrupt</b>: data came back but did not match its "
         "checksum. <b>gen</b>: a drive returned stale data (it missed writes). Any non-zero value deserves a "
-        "scrub; growing values mean the drive or its connection is failing. Reset them after fixing a cause."),
+        "scrub; growing values mean the drive or its connection is failing. The counters <b>keep old errors "
+        "until you reset them</b>: a drive that was unplugged while the pool was in use counts every write it "
+        "missed. After a scrub has repaired that, usbpool offers to reset them, so new errors stand out."),
+    "remount": ("Remount (drive plugged in again)",
+        "A drive that was unplugged while the pool was mounted cannot rejoin it while it stays mounted, not "
+        "even in the same port. Remount unmounts the pool and mounts it again so it uses the drive again, then "
+        "starts a scrub that copies over everything the drive missed. A pool whose drives were <b>all</b> "
+        "unplugged stays mounted with nothing behind it; unmount or remount it the same way."),
     "md.errors": ("Read errors (mdadm)",
         "Read errors corrected by mdadm on this drive. A few can happen; a growing number means the drive is "
         "failing."),
@@ -133,7 +143,8 @@ G = {
         "Makes you the owner of the pool's top folder so you can create files there and usbpool can keep the "
         "drive names on the pool itself."),
     "forget": ("Forget pool",
-        "Removes the pool from this list only. Nothing on the drives changes; Import brings it back."),
+        "Removes the pool from this list only. Nothing on the drives changes; Import brings it back. If the "
+        "pool is mounted, you can unmount it at the same time; otherwise it stays mounted but is no longer shown."),
     "destroy": ("Destroy pool",
         "Erases the pool from all of its connected drives so they can be reused. All files in it are lost. Other "
         "partitions on those drives, if any, are kept."),

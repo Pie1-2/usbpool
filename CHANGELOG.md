@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Running scrubs, checks, rebalances and replacements are easy to see: in the status badge, the pool list and
+  the window title, with a blue progress box that says to keep the drives plugged in. They show up as soon as
+  they start, and a message appears when one has ended.
+- A drive that was unplugged while the pool was mounted and is plugged in again is recognised. btrfs cannot take
+  it back while mounted, so the app offers **Remount**: unmount, mount again and scrub.
+- A pool whose drives were all unplugged while it was mounted is recognised. It shows as "Drives unplugged"
+  with Unmount (or Remount once the drives are back), and Import lists it instead of hiding it.
+
+### Changed
+- Unmount and Eject stop a running scrub (and pause a rebalance, which btrfs continues at the next mount)
+  after asking. Before, the unmount failed with "target is busy".
+- When something keeps a pool busy, the error names the programs, for example `dolphin (pid 1234)`.
+- Forget offers to unmount a mounted pool. Before, it stayed mounted but disappeared from the list.
+- Error counters: btrfs keeps them until they are reset, so a drive that was unplugged once keeps showing
+  thousands of errors. After a clean scrub with no new errors since, the app calls them old errors and offers
+  to reset them. A scrub that repaired everything is no longer shown as a problem.
+- Mounting makes the kernel forget drive names that no longer exist, so a pool whose drives came back under new
+  names (for example on a new hub) mounts normally.
+
 ## 1.1.1 — 2026-12-17
 
 - The app shows its real version number. 1.1.0 still called itself 1.0.1; it is otherwise the same.
