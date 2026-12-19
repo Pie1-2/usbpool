@@ -323,7 +323,7 @@ class Build(unittest.TestCase):
                  "devs": {"sdx"}, "ports": set(), "fsdev": set(), "sev": model.BAD, "earlier": False}
         pink = self.build(events=[event])["members"][0]
         self.assertEqual((pink["health"], pink["ev_bad"], pink["ev_since"]), (model.WARN, 1, "since boot"))
-        self.store.meta(PID)["errors_reset"] = model.datetime(2026, 12, 19, 2, 0).timestamp()
+        self.store.meta(PID)["errors_reset"] = model.datetime.fromisoformat("2026-12-19T02:00:00+01:00").timestamp()
         pool = self.build(events=[event])
         pink = pool["members"][0]
         self.assertEqual((pink["health"], pink["ev_bad"], pink["ev_earlier"]), (model.OK, 0, 1))
