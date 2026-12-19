@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-19
 
 ### Added
 - Running scrubs, checks, rebalances and replacements are easy to see: in the status badge, the pool list and
