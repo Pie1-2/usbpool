@@ -185,9 +185,9 @@ class FindStale(unittest.TestCase):
 
 # ----------------------------------------------------------------------------- GUI model
 
-def lsblk_disk(name, uuid=PID):
+def lsblk_disk(name, uuid=PID, serial=None):
     return {"name": name, "path": f"/dev/{name}", "type": "disk", "tran": "usb", "size": 1 << 34,
-            "fstype": "btrfs", "uuid": uuid, "mountpoints": [None]}
+            "fstype": "btrfs", "uuid": uuid, "mountpoints": [None], "serial": serial}
 
 
 class Build(unittest.TestCase):
@@ -209,7 +209,8 @@ class Build(unittest.TestCase):
         self.sync = mock.patch.object(store.Store, "sync_file", return_value=True).start()
         self.addCleanup(mock.patch.stopall)
 
-    def build(self, missing=(), plugged=(), errors=None, scrub=None, mounted=True, subs_known=True):
+    def build(self, missing=(), plugged=(), errors=None, scrub=None, mounted=True, subs_known=True, events=(),
+              serials=None):
         present = [s for s in (1, 2, 3) if s not in missing]
         local = {"mounted": mounted, "mnt": "/mnt/TestPool2" if mounted else None, "fs_uuid": PID,
                  "degraded_mount": bool(missing), "usage": {}, "profiles": {}, "open": mounted,
@@ -219,11 +220,12 @@ class Build(unittest.TestCase):
                  "sub": self.SUBS[s] if subs_known or s not in missing else None} for s in (1, 2, 3)]
         status = {"found": True, "total_devices": 3, "devices": devs,
                   "check": {"fields": scrub or {}, "never": not scrub, "raw": ""}}
-        blk = [lsblk_disk(f"sd{'xyz'[s - 1]}") for s in present] + [lsblk_disk(f"sd{'ghi'[s - 1]}") for s in plugged]
+        blk = ([lsblk_disk(f"sd{'xyz'[s - 1]}", serial=(serials or {}).get(s)) for s in present]
+               + [lsblk_disk(f"sd{'ghi'[s - 1]}") for s in plugged])
         for s in plugged:
             self.udev[f"/dev/sd{'ghi'[s - 1]}"] = {"ID_FS_UUID_SUB": self.SUBS[s]}
         detected = system.detect_pools(blk)
-        return model.build(PID, self.store, local, status, [], blk, detected, True)
+        return model.build(PID, self.store, local, status, list(events), blk, detected, True)
 
     @staticmethod
     def actions(pool):
@@ -316,12 +318,58 @@ class Build(unittest.TestCase):
         self.assertEqual(meta["scrub_io"]["io"], {"1": 8, "2": 0})
         self.assertEqual(w.pending[2], "scrub")
 
+    def test_reset_counters_also_ends_old_kernel_messages(self):
+        event = {"ts": "2026-12-19T01:48:41+01:00", "msg": "BTRFS error: bdev /dev/sdx errs: gen 6",
+                 "devs": {"sdx"}, "ports": set(), "fsdev": set(), "sev": model.BAD, "earlier": False}
+        pink = self.build(events=[event])["members"][0]
+        self.assertEqual((pink["health"], pink["ev_bad"], pink["ev_since"]), (model.WARN, 1, "since boot"))
+        self.store.meta(PID)["errors_reset"] = model.datetime(2026, 12, 19, 2, 0).timestamp()
+        pool = self.build(events=[event])
+        pink = pool["members"][0]
+        self.assertEqual((pink["health"], pink["ev_bad"], pink["ev_earlier"]), (model.OK, 0, 1))
+        self.assertEqual(pink["ev_since"], "since the counters were reset")
+        self.assertEqual(pool["events"], [event])                       # still listed
+        event["ts"] = "2026-12-19T02:10:00+01:00"                       # a new one counts again
+        self.assertEqual(self.build(events=[event])["members"][0]["ev_bad"], 1)
+
+    def test_name_comes_back_by_serial(self):
+        self.store.data["known_drives"] = {"SER1": {"name": "Pink", "color": "#e8559b"},
+                                           "SER2": {"name": "Blue", "color": "#3b7ddd"}}
+        pool = self.build(serials={1: "SER1", 2: "SER2", 3: "SER2"})
+        self.assertEqual([m["name"] for m in pool["members"]], ["Pink", "Drive 2", "Drive 3"])  # 2 and 3 alike
+        self.assertEqual(self.store.meta(PID)["members"]["sub-pink"]["name"], "Pink")             # kept from now on
+
     def test_busy_text(self):
         self.assertEqual(model.busy_text(None), "")
         self.assertEqual(model.busy_text(("Rebalance running: 3 out of about 9 chunks", 66.7, None)),
                          "Rebalance running · 67%")
         self.assertEqual(model.busy_text(("Running: device add", None, None)), "Running: device add")
         self.assertEqual(model.busy_text(("Starting the scrub…", None, None)), "Starting the scrub…")
+
+
+class PoolFile(unittest.TestCase):
+    """Drive names stored on the pool survive Forget and Import."""
+
+    def test_import_keeps_the_names_on_the_pool(self):
+        with tempfile.TemporaryDirectory() as d:
+            mnt = os.path.join(d, "pool")
+            os.mkdir(mnt)
+            names = {"sub-pink": {"name": "Pink", "color": "#e8559b"}}
+            with open(os.path.join(mnt, store.POOL_FILE), "w") as f:
+                json.dump({"usbpool": 2, "type": "btrfs", "label": "p", "profiles": {"data": "raid1"},
+                           "members": names, "slots": {"1": "sub-pink"}}, f)
+            s = store.Store(os.path.join(d, "config.json"))
+            s.add_pool(PID, "btrfs", "p")                   # imported again: nothing known locally
+            s.remember(PID, "sub-blue", None, 2)            # the app notes the slots first (marks it changed)
+            self.assertTrue(s.sync_file(PID, mnt))
+            self.assertEqual(s.meta(PID)["members"], names)
+            self.assertEqual(s.meta(PID)["slots"], {"1": "sub-pink", "2": "sub-blue"})
+            with open(os.path.join(mnt, store.POOL_FILE)) as f:
+                self.assertEqual(json.load(f)["members"], names)
+            s.set_drive(PID, "sub-pink", None, "Rose", "#e8559b")     # a rename made here still wins
+            s.sync_file(PID, mnt)
+            with open(os.path.join(mnt, store.POOL_FILE)) as f:
+                self.assertEqual(json.load(f)["members"]["sub-pink"]["name"], "Rose")
 
 
 # ----------------------------------------------------------------------------- main window logic

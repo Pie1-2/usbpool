@@ -837,7 +837,12 @@ class MainWindow(QMainWindow):
     def reset_stats(self):
         if self.confirm("Reset error counters", "Set every drive's error counters back to zero?\n\nDo this after "
                         "fixing a problem (for example a loose cable) so that new errors stand out."):
-            self.admin(["reset-stats", self.pid], "Resetting error counters")
+            pid = self.pid
+
+            def done(_o):
+                self.store.meta(pid)["errors_reset"] = time.time()
+                self.store.save()
+            self.admin(["reset-stats", pid], "Resetting error counters", on_success=done)
 
     def grow_fs(self):
         self.admin(["grow-fs", self.pid], "Growing the filesystem")

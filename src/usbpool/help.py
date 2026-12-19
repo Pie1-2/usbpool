@@ -104,7 +104,9 @@ G = {
         "checksum. <b>gen</b>: a drive returned stale data (it missed writes). Any non-zero value deserves a "
         "scrub; growing values mean the drive or its connection is failing. The counters <b>keep old errors "
         "until you reset them</b>: a drive that was unplugged while the pool was in use counts every write it "
-        "missed. After a scrub has repaired that, usbpool offers to reset them, so new errors stand out."),
+        "missed. After a scrub has repaired that, usbpool offers to reset them, so new errors stand out. "
+        "Kernel messages logged before the reset then no longer count against the drive's health either; "
+        "they stay listed under Kernel events."),
     "remount": ("Remount (drive plugged in again)",
         "A drive that was unplugged while the pool was mounted cannot rejoin it while it stays mounted, not "
         "even in the same port. Remount unmounts the pool and mounts it again so it uses the drive again, then "

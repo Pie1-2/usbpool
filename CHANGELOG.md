@@ -21,6 +21,14 @@
   to reset them. A scrub that repaired everything is no longer shown as a problem.
 - Mounting makes the kernel forget drive names that no longer exist, so a pool whose drives came back under new
   names (for example on a new hub) mounts normally.
+- Resetting the error counters also stops kernel messages from before the reset from counting against a
+  drive's health. They stay listed under Kernel events.
+
+### Fixed
+- Drive names and colors were lost when a pool was forgotten and imported again: the empty local copy
+  overwrote the names stored on the pool. Syncing now keeps everything the pool file knows, and a drive
+  without a name gets back the one it last had (recognised by its serial number, if no other drive in the
+  pool has the same one).
 
 ## 1.1.1 — 2026-12-17
 

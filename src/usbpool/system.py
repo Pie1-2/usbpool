@@ -33,6 +33,14 @@ def run(args, timeout=10):
         return 1, "", str(e)
 
 
+def boot_time():
+    """When this boot started, in seconds since the epoch."""
+    for line in (read("/proc/stat", "") or "").splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    return 0
+
+
 def read(path, default=None):
     try:
         with open(path) as f:

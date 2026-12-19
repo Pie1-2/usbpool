@@ -136,11 +136,14 @@ class Store:
         m = self.meta(pool_id)
         before = json.dumps(m, sort_keys=True)
         pf = _load(path)
-        if pf and pf.get("usbpool") == 2 and not m.get("dirty"):
+        if pf and pf.get("usbpool") == 2:
+            # Local changes not written yet win, but nothing the pool file knows is dropped: right after an
+            # import, the local copy has only just noted the drives' slots and knows no names yet.
+            dirty = m.get("dirty")
             for k in ("members", "slots"):
                 if isinstance(pf.get(k), dict):
-                    m[k] = {**m[k], **pf[k]}
-            if isinstance(pf.get("profiles"), dict) and pf["profiles"]:
+                    m[k] = {**pf[k], **m[k]} if dirty else {**m[k], **pf[k]}
+            if isinstance(pf.get("profiles"), dict) and pf["profiles"] and not (dirty and m.get("profiles")):
                 m["profiles"] = pf["profiles"]
         want = {"usbpool": 2, "type": self.type(pool_id), "label": self.label(pool_id),
                 "profiles": m.get("profiles") or {}, "members": m["members"], "slots": m["slots"]}

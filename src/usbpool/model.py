@@ -126,17 +126,28 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     md_name = L.get("md_name")
     pool_events = [e for e in events if e["devs"] & our_devs or e["ports"] & our_ports
                    or e["fsdev"] & our_devs or (md_name and md_name in e["fsdev"])]
+    # Resetting the error counters means "dealt with": what the kernel logged before no longer counts either.
+    reset = store.meta(pool_id).get("errors_reset") or 0
+    since = "since the counters were reset" if reset > system.boot_time() else "since boot"
+    serials = [m.get("serial") for m in members.values() if m.get("serial")]
     for i, m in enumerate(sorted(members.values(), key=lambda x: (x.get("slot") is None, x.get("slot") or 0))):
         store.remember(pool_id, m.get("sub"), m.get("serial"), m.get("slot"))
         cfg = store.drive(pool_id, m.get("sub"), m.get("serial"), m.get("slot"))
+        known = store.suggestion(m.get("serial")) if not cfg and m.get("sub") else {}
+        if known.get("name") and serials.count(m["serial"]) == 1:
+            # The name this drive had before, e.g. in this pool before it was forgotten and imported again.
+            store.set_drive(pool_id, m["sub"], m["serial"], known["name"], known.get("color") or "#8a8f98")
+            cfg = known
         m["name"] = cfg.get("name") or f"Drive {(m['slot'] + (1 if ptype == 'mdadm' else 0)) if m.get('slot') is not None else i + 1}"
         m["color"] = cfg.get("color") or "#8a8f98"
         mine = [e for e in pool_events if (m.get("dev") and m["dev"] in e["devs"])
                 or (m.get("port_id") and m["port_id"] in e["ports"])]
         # Health only looks at this boot, so a problem that was fixed does not linger for a week.
-        m["ev_bad"] = sum(1 for e in mine if e["sev"] == BAD and not e["earlier"])
-        m["ev_warn"] = sum(1 for e in mine if e["sev"] == WARN and not e["earlier"])
-        m["ev_earlier"] = sum(1 for e in mine if e["sev"] in (BAD, WARN) and e["earlier"])
+        old = [e["earlier"] or _event_time(e) <= reset for e in mine]
+        m["ev_bad"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] == BAD and not o)
+        m["ev_warn"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] == WARN and not o)
+        m["ev_earlier"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] in (BAD, WARN) and o)
+        m["ev_since"] = since
         m["health"], m["health_text"] = member_health(ptype, m, L["mounted"] or L.get("open"))
     member_list = sorted(members.values(), key=lambda x: (x.get("slot") is None, x.get("slot") or 0, x["key"]))
     for e in pool_events:
@@ -284,6 +295,13 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     pool["busy_text"] = busy_text(pool["activity"])
     issues.sort(key=lambda i: -SEV_RANK[i[0]])
     return pool
+
+
+def _event_time(e):
+    try:
+        return datetime.fromisoformat(e["ts"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return float("inf")         # unknown: treat as new
 
 
 def io_errors(m):
