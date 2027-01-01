@@ -124,15 +124,27 @@ def superblock(path):
     rc, out, _ = capture("btrfs", "inspect-internal", "dump-super", path)
     f = dict(p for p in (line.split(None, 1) for line in out.splitlines()) if len(p) == 2)
     try:
-        return {"slot": int(f["dev_item.devid"]), "generation": int(f["generation"])} if rc == 0 else None
+        return {"id": f["fsid"], "slot": int(f["dev_item.devid"]),
+                "generation": int(f["generation"])} if rc == 0 else None
     except (KeyError, ValueError):
         return None
 
 
+def superblocks(pool):
+    """{path: superblock} of every connected drive that carries the pool's id.
+
+    Also asks btrfs for its drives: udev (and so lsblk) does not always notice that a blank drive became part of
+    the pool by replacing another one.
+    """
+    paths = [n["path"] for _, n in devices.nodes_with("btrfs", pool["id"])]
+    paths += [d["path"] for d in pool["devices"] if d["path"] and not d["missing"]]
+    found = {p: superblock(p) for p in dict.fromkeys(paths)}
+    return {p: sb for p, sb in found.items() if sb and sb["id"] == pool["id"]}
+
+
 def newest(supers):
     """The drive that saw the pool's last change, so it is certainly part of the pool. supers: {path: superblock}"""
-    known = {p: sb["generation"] for p, sb in supers.items() if sb}
-    return max(known, key=known.get) if known else None
+    return max(supers, key=lambda p: supers[p]["generation"]) if supers else None
 
 
 def leftovers(pool):
@@ -143,12 +155,12 @@ def leftovers(pool):
     unplugged for a while is not a leftover: its slot is still empty.
     """
     nodes = devices.nodes_with("btrfs", pool["id"])
-    if len(nodes) < 2 or busy(pool):
+    if not nodes or busy(pool):
         return []
-    supers = {n["path"]: superblock(n["path"]) for _, n in nodes}
+    supers = superblocks(pool)
+    if len(supers) < 2:
+        return []
     top = newest(supers)
-    if not top:
-        return []
     if pool["mounted_at"]:
         slots = {d["slot"] for d in pool["devices"]}
     else:           # unmounted, `filesystem show` also lists removed drives; the pool itself knows better
@@ -158,7 +170,7 @@ def leftovers(pool):
     members = {d["slot"]: d["path"] for d in pool["devices"] if d["path"] and not d["missing"]}
     old = []
     for disk, n in nodes:
-        sb = supers[n["path"]]
+        sb = supers.get(n["path"])
         if not sb:
             continue
         current = top if sb["slot"] not in slots else members.get(sb["slot"])
@@ -282,13 +294,8 @@ def mount(conf, pool, degraded=False):
     run("btrfs", "device", "scan", check=False)
     # Not by UUID: a drive that was replaced while unplugged and is back has the same one, and mounting through
     # it fails with "File exists".
-    source = newest({n["path"]: superblock(n["path"]) for _, n in devices.nodes_with("btrfs", pool["id"])})
+    source = newest(superblocks(pool))
     mounts.mount(source or f"UUID={pool['id']}", pool["mountpoint"], "btrfs", mount_opts(conf, degraded=degraded))
-
-
-def scrub_running(mnt):
-    rc, so, _ = capture("btrfs", "scrub", "status", mnt)
-    return rc == 0 and kv(so).get("Status", "").lower() == "running"
 
 
 def stop_activity(pool):
@@ -301,8 +308,8 @@ def stop_activity(pool):
     if op == "balance":
         run("btrfs", "balance", "pause", mnt, check=False)
         print("Paused the rebalance; it continues when the pool is mounted again.", flush=True)
-    if scrub_running(mnt):
-        run("btrfs", "scrub", "cancel", mnt, check=False)
+    # Just try it: `scrub status` of older btrfs-progs does not show a scrub in its first 5 seconds.
+    if capture("btrfs", "scrub", "cancel", mnt)[0] == 0:
         print("Stopped the running scrub; start it again when convenient.", flush=True)
 
 

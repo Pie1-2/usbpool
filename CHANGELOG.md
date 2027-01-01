@@ -23,6 +23,8 @@ Fixes for the problems found in an independent test on Debian 13 with simulated 
 - The pool list showed a green dot for a pool with a missing drive, unless that pool was selected.
 - An mdadm array that is assembled but not running, for example with only one of its drives connected, can be
   mounted degraded or destroyed. Before, the app said that none of its drives were connected.
+- Unmounting failed with "still in use by btrfs" in the first seconds after starting a scrub, with the btrfs tools
+  of Ubuntu 24.04. usbpool now stops such a scrub as well.
 - When the password prompt is cancelled, the create wizard opens again with everything still filled in.
 - usbpool keeps only the first and the four newest backups of `/etc/fstab`; `uninstall.sh --purge` removes them all.
 - README: the package list for Debian and Ubuntu was missing `pkexec`.

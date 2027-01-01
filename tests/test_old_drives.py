@@ -14,6 +14,7 @@ from usbpool_root import btrfs, common, devices, mdadm, mounts, pools
 SUPER = """superblock: bytenr=65536, device=/dev/{0}
 ---------------------------------------------------------
 csum_type\t\t0 (crc32c)
+fsid\t\t\t{3}
 generation\t\t{2}
 chunk_root_generation\t9
 cache_generation\t7
@@ -50,8 +51,11 @@ class Drives(unittest.TestCase):
 
     def setUp(self):
         self.sb, self.tree_slots = {}, (1, 2, 3)
+        self.unnoticed = set()          # drives with the pool's id that udev, and so lsblk, still takes for blank
+        self.ids = {}                   # {name: filesystem id}, if it is not the pool's
         for target, name, new in ((btrfs, "capture", self.capture), (btrfs, "busy", lambda p: None),
-                                  (devices, "lsblk", lambda *a: [node(n, fstype="btrfs", uuid=U) for n in self.sb]
+                                  (devices, "lsblk", lambda *a: [node(n) if n in self.unnoticed else
+                                                                 node(n, fstype="btrfs", uuid=U) for n in self.sb]
                                    + [node("sdx", fstype="btrfs", uuid="other")]),
                                   (devices, "diskseq", lambda n: "7")):
             p = mock.patch.object(target, name, new)
@@ -61,7 +65,8 @@ class Drives(unittest.TestCase):
     def capture(self, *args, **_):
         if "dump-super" in args:
             name = args[-1].rpartition("/")[2]
-            return (0, SUPER.format(name, *self.sb[name]), "") if self.sb[name] else (1, "", "bad magic")
+            return (0, SUPER.format(name, *self.sb[name], self.ids.get(name, U)), "") if self.sb[name] \
+                else (1, "", "bad magic")
         if "dump-tree" in args:
             return 0, "".join(f"\t\tdevid {s} total_bytes 1 bytes_used 1\n\t\tuuid 11111111-aaaa-4bbb-8ccc-00000000000{s}\n"
                               for s in self.tree_slots), ""
@@ -91,6 +96,17 @@ class Drives(unittest.TestCase):
         status = btrfs.status(self.pool(False, s1="sda", s2="sdb", s3="sdc"))
         self.assertEqual([d["slot"] for d in status["devices"]], [1, 2])       # not shown as a member
 
+    def test_replacement_that_udev_did_not_notice(self):
+        self.sb, self.unnoticed = {"sda": (1, 13), "sdb": (2, 9), "sdd": (2, 13)}, {"sdd"}
+        for mounted in (True, False):
+            self.assertEqual(self.old(mounted, s1="sda", s2="sdd"), [("/dev/sdb", 2, "7")])
+
+    def test_name_that_now_belongs_to_another_drive(self):
+        self.sb, self.unnoticed = {"sda": (1, 13), "sdb": (2, 9), "sdd": (2, 99)}, {"sdd"}
+        self.ids["sdd"] = "other"
+        self.assertEqual(self.old(s1="sda", s2="sdd"), [])
+        self.assertEqual(self.mount_source(), "/dev/sda")
+
     def test_nothing_is_called_old_when_in_doubt(self):
         pool = {"s1": "sda", "s2": "sdd"}
         self.sb = {"sda": (1, 13), "sdb": (2, 13), "sdd": (2, 13)}              # same generation
@@ -112,7 +128,9 @@ class Drives(unittest.TestCase):
     def test_mounts_through_a_current_member(self):
         self.sb = {"sdb": (2, 9), "sda": (1, 13), "sdd": (2, 13)}
         self.assertEqual(self.mount_source(), "/dev/sda")
-        self.sb = {"sdb": None}
+        self.sb, self.unnoticed = {"sdb": (2, 9), "sda": None, "sdd": (2, 13)}, {"sdd"}
+        self.assertEqual(self.mount_source(), "/dev/sdd")       # not through the old drive sdb
+        self.sb = {"sda": None, "sdb": None, "sdd": None}
         self.assertEqual(self.mount_source(), f"UUID={U}")
 
 

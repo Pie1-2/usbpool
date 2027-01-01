@@ -126,13 +126,18 @@ class StopActivity(unittest.TestCase):
         self.addCleanup(out.__exit__, None, None, None)
 
     def stop(self, op=None, scrub="finished"):
-        with mock.patch.object(btrfs, "busy", return_value=op), \
-                mock.patch.object(btrfs, "capture", return_value=(0, f"Status:  {scrub}\n", "")):
+        def capture(*args, **_):
+            if args == ("btrfs", "scrub", "cancel", "/mnt/p"):
+                self.cancels += 1
+                return (0, "scrub cancelled", "") if scrub == "running" else (2, "", "ERROR: scrub cancel failed: not running")
+            return 0, "no stats available", ""          # btrfs-progs 6.6 right after a scrub was started
+        self.cancels = 0
+        with mock.patch.object(btrfs, "busy", return_value=op), mock.patch.object(btrfs, "capture", capture):
             btrfs.stop_activity(self.pool)
 
     def test_scrub_is_stopped(self):
         self.stop(scrub="running")
-        self.assertEqual(self.commands, [("btrfs", "scrub", "cancel", "/mnt/p")])
+        self.assertEqual(self.cancels, 1)
         self.assertIn("Stopped the running scrub", self.out.getvalue())
 
     def test_rebalance_is_paused(self):
@@ -142,12 +147,13 @@ class StopActivity(unittest.TestCase):
     def test_nothing_running(self):
         self.stop(op="balance paused")
         self.assertEqual(self.commands, [])
+        self.assertNotIn("scrub", self.out.getvalue())
 
     def test_replacement_must_finish(self):
         with self.assertRaises(common.Abort) as e:
             self.stop(op="device replace", scrub="running")
         self.assertIn("wait for it to finish", str(e.exception))
-        self.assertEqual(self.commands, [])
+        self.assertEqual((self.commands, self.cancels), ([], 0))
 
     def test_mount_forgets_old_drive_names_first(self):
         self.pool["mounted_at"] = None
