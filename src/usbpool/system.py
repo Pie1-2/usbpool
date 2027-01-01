@@ -72,6 +72,16 @@ def load_sys_conf():
     return conf
 
 
+# Options every pool is mounted with, unless the settings file turns them off (mirrors the root helper).
+SAFE_OPTS = {"nosuid": "suid", "nodev": "dev"}
+
+
+def missing_safe_opts(opts, pool_type):
+    """The SAFE_OPTS a mount or an fstab line (list of options) lacks. Pools set up before 1.2.1 have none."""
+    allowed = load_sys_conf().get("MOUNT_OPTS_BTRFS" if pool_type == "btrfs" else "MOUNT_OPTS", "").split(",")
+    return [o for o, off in SAFE_OPTS.items() if o not in opts and off not in opts and off not in allowed]
+
+
 # ----------------------------------------------------------------------------- block devices
 
 def lsblk_all():
@@ -218,6 +228,15 @@ def fstab_has(fs_uuid):
         f = line.split()
         if f and normal_spec(f[0]) == f"UUID={fs_uuid}":
             return f[1] if len(f) > 1 else "?"
+    return None
+
+
+def fstab_opts(fs_uuid):
+    """Mount options in the pool's fstab line, or None without one."""
+    for line in (read("/etc/fstab", "") or "").splitlines():
+        f = line.split()
+        if fs_uuid and len(f) > 3 and normal_spec(f[0]) == f"UUID={fs_uuid}":
+            return f[3].split(",")
     return None
 
 
@@ -370,6 +389,22 @@ def btrfs_local(fs_uuid):
     used = read(f"{base}/allocation/data/bytes_used")
     st["data_used"] = int(used) if used and used.isdigit() else None
     return st
+
+
+def btrfs_missing(fs_uuid, devinfo):
+    """(missing, expected) drives of a mounted btrfs pool.
+
+    Does not rely on the kernel marking an unplugged drive as missing: the pool's drives that no longer exist
+    are counted as well. Slot 0 is the target of a running replacement.
+    """
+    slots = [d for slot, d in devinfo.items() if slot != 0]
+    try:
+        held = os.listdir(f"/sys/fs/btrfs/{fs_uuid}/devices")
+    except OSError:
+        held = None
+    flagged = sum(d["missing"] for d in slots)
+    there = len(slots) if held is None else sum(os.path.exists(f"/sys/class/block/{n}") for n in held)
+    return max(flagged, len(slots) - there), len(slots)
 
 
 def btrfs_usage(mnt):

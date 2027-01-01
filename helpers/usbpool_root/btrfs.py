@@ -4,7 +4,7 @@ import os
 import re
 
 from . import devices, mounts, udev
-from .common import Abort, capture, check_label, die, run
+from .common import Abort, capture, check_label, die, have, run
 
 TYPE = "btrfs"
 # profile -> (minimum drives, drive failures survived)
@@ -119,6 +119,67 @@ def chunk_layout(dev_path):
     return parse_chunk_tree(out)
 
 
+def superblock(path):
+    """Which slot of the pool a drive was made for, and the last change of the pool it saw (its generation)."""
+    rc, out, _ = capture("btrfs", "inspect-internal", "dump-super", path)
+    f = dict(p for p in (line.split(None, 1) for line in out.splitlines()) if len(p) == 2)
+    try:
+        return {"id": f["fsid"], "slot": int(f["dev_item.devid"]),
+                "generation": int(f["generation"])} if rc == 0 else None
+    except (KeyError, ValueError):
+        return None
+
+
+def superblocks(pool):
+    """{path: superblock} of every connected drive that carries the pool's id.
+
+    Also asks btrfs for its drives: udev (and so lsblk) does not always notice that a blank drive became part of
+    the pool by replacing another one.
+    """
+    paths = [n["path"] for _, n in devices.nodes_with("btrfs", pool["id"])]
+    paths += [d["path"] for d in pool["devices"] if d["path"] and not d["missing"]]
+    found = {p: superblock(p) for p in dict.fromkeys(paths)}
+    return {p: sb for p, sb in found.items() if sb and sb["id"] == pool["id"]}
+
+
+def newest(supers):
+    """The drive that saw the pool's last change, so it is certainly part of the pool. supers: {path: superblock}"""
+    return max(supers, key=lambda p: supers[p]["generation"]) if supers else None
+
+
+def leftovers(pool):
+    """Connected drives that carry the pool's id but are not part of it any more.
+
+    They were unplugged when they were replaced or removed, so btrfs could not erase them. A replacement takes
+    over the slot *and* the member UUID, so only the generation tells the two apart. A member that was merely
+    unplugged for a while is not a leftover: its slot is still empty.
+    """
+    nodes = devices.nodes_with("btrfs", pool["id"])
+    if not nodes or busy(pool):
+        return []
+    supers = superblocks(pool)
+    if len(supers) < 2:
+        return []
+    top = newest(supers)
+    if pool["mounted_at"]:
+        slots = {d["slot"] for d in pool["devices"]}
+    else:           # unmounted, `filesystem show` also lists removed drives; the pool itself knows better
+        slots = {int(s) for s in chunk_layout(top).get("dev_uuids") or {}}
+        if not slots:
+            return []
+    members = {d["slot"]: d["path"] for d in pool["devices"] if d["path"] and not d["missing"]}
+    old = []
+    for disk, n in nodes:
+        sb = supers.get(n["path"])
+        if not sb:
+            continue
+        current = top if sb["slot"] not in slots else members.get(sb["slot"])
+        if current and current != n["path"] and supers.get(current) \
+                and sb["generation"] < supers[current]["generation"]:
+            old.append(devices.old_drive(disk, n, sb["slot"]))
+    return old
+
+
 def kv(text):
     fields = {}
     for line in text.splitlines():
@@ -129,11 +190,13 @@ def kv(text):
 
 
 def status(pool):
-    present = [d for d in pool["devices"] if not d["missing"]]
+    old = leftovers(pool)
+    members = [d for d in pool["devices"] if d["path"] not in {x["path"] for x in old}]
+    present = [d for d in members if not d["missing"]]
     res = {"layout": chunk_layout(present[0]["path"]) if present else None, "check": None,
-           "balance": None, "replace": None}
+           "balance": None, "replace": None, "devices": members, "leftovers": old}
     lay = res["layout"] or {}
-    for d in pool["devices"]:
+    for d in members:
         if not d.get("sub"):
             d["sub"] = (lay.get("dev_uuids") or {}).get(str(d["slot"]))
     mnt = pool["mounted_at"]
@@ -188,7 +251,8 @@ def require_idle(pool):
             "wait for it to finish (or cancel it) and try again")
 
 
-def create(conf, label, opts, disks):
+def check_create(label, opts, count):
+    """Everything that can be wrong with a new pool, checked before its drives are erased."""
     check_label(label)
     data, meta = opts.get("data"), opts.get("metadata")
     if data not in PROFILES or meta not in METADATA_PROFILES:
@@ -196,8 +260,14 @@ def create(conf, label, opts, disks):
     need = PROFILES[data][0]
     if meta.startswith("raid1"):
         need = max(need, {"raid1": 2, "raid1c3": 3, "raid1c4": 4}[meta])
-    if len(disks) < need:
+    if count < need:
         die(f"{data}/{meta} needs at least {need} drives")
+    if not have("mkfs.btrfs"):
+        die("mkfs.btrfs is not available (install btrfs-progs)")
+
+
+def create(conf, label, opts, disks):
+    data, meta = opts["data"], opts["metadata"]
     devs = [d["path"] for d in disks]
     print("$ mkfs.btrfs -f -L " + label + f" -d {data} -m {meta} " + " ".join(devs), flush=True)
     rc, out, err = capture("mkfs.btrfs", "-f", "-L", label, "-d", data, "-m", meta, *devs, timeout=600)
@@ -222,12 +292,10 @@ def mount(conf, pool, degraded=False):
     # forget such stale entries, then register the drives that are really there.
     run("btrfs", "device", "scan", "--forget", check=False)
     run("btrfs", "device", "scan", check=False)
-    mounts.mount(f"UUID={pool['id']}", pool["mountpoint"], "btrfs", mount_opts(conf, degraded=degraded))
-
-
-def scrub_running(mnt):
-    rc, so, _ = capture("btrfs", "scrub", "status", mnt)
-    return rc == 0 and kv(so).get("Status", "").lower() == "running"
+    # Not by UUID: a drive that was replaced while unplugged and is back has the same one, and mounting through
+    # it fails with "File exists".
+    source = newest(superblocks(pool))
+    mounts.mount(source or f"UUID={pool['id']}", pool["mountpoint"], "btrfs", mount_opts(conf, degraded=degraded))
 
 
 def stop_activity(pool):
@@ -240,8 +308,8 @@ def stop_activity(pool):
     if op == "balance":
         run("btrfs", "balance", "pause", mnt, check=False)
         print("Paused the rebalance; it continues when the pool is mounted again.", flush=True)
-    if scrub_running(mnt):
-        run("btrfs", "scrub", "cancel", mnt, check=False)
+    # Just try it: `scrub status` of older btrfs-progs does not show a scrub in its first 5 seconds.
+    if capture("btrfs", "scrub", "cancel", mnt)[0] == 0:
         print("Stopped the running scrub; start it again when convenient.", flush=True)
 
 
@@ -279,6 +347,10 @@ def reset_stats(pool):
     run("btrfs", "device", "stats", "-z", require_mounted(pool))
 
 
+def check_add(pool):
+    require_mounted(pool)
+
+
 def add(conf, pool, disk, grow=False):
     mnt = require_mounted(pool)
     run("btrfs", "device", "add", "-f", disk["path"], mnt)
@@ -286,11 +358,35 @@ def add(conf, pool, disk, grow=False):
         run("btrfs", "balance", "start", "--bg", "--full-balance", mnt)
 
 
+def check_replace(pool, old, disk):
+    """Everything btrfs would refuse, checked before the new drive is erased."""
+    require_mounted(pool)
+    if not re.fullmatch(r"[1-9]\d{0,4}", old):
+        die("unknown drive slot")
+    member = next((d for d in pool["devices"] if d["slot"] == int(old)), None)
+    if not member:
+        die("unknown drive slot")
+    if int(disk.get("size") or 0) < (member["size"] or 0):          # a missing drive's size can be unknown (0)
+        die(f"{disk['path']} is smaller than the drive it would replace")
+
+
 def replace(conf, pool, old, disk):
     mnt = require_mounted(pool)
-    if not re.fullmatch(r"[1-9]\d{0,4}", old) or int(old) not in {d["slot"] for d in pool["devices"]}:
-        die("unknown drive slot")
     run("btrfs", "replace", "start", "-f", old, disk["path"], mnt)
+
+
+def use_full_size(pool):
+    """A larger replacement is used only up to the size of the drive it replaced, until it is told to grow."""
+    mnt = require_mounted(pool)
+    grown = False
+    for d in pool["devices"]:
+        disk = devices.disk_of(d["path"]) if d["path"] and not d["missing"] else None
+        full = next((int(n.get("size") or 0) for n in devices.walk(disk) if n["path"] == d["path"]), 0) if disk else 0
+        if full > d["size"] * 1.01:
+            run("btrfs", "filesystem", "resize", f"{d['slot']}:max", mnt)
+            grown = True
+    if not grown:
+        print("The pool already uses all of every drive.", flush=True)
 
 
 def remove_missing(pool):

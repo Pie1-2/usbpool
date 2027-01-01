@@ -109,6 +109,12 @@ def mount(source, mnt, fstype, opts, give_to_user=False):
         chown_to_user(mnt)
 
 
+def add_options(fs_uuid, opts):
+    """Turn on mount options for a mounted filesystem, wherever it is mounted, without unmounting it."""
+    for mnt in mounted_targets(fs_uuid):
+        run("mount", "-o", ",".join(["remount"] + opts), mnt)
+
+
 def umount_all(fs_uuid):
     """Unmount the filesystem everywhere, newest mount first (it may be nested in an older one)."""
     for mnt in reversed(mounted_targets(fs_uuid)):

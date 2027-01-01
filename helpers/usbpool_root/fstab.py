@@ -6,10 +6,11 @@ import shutil
 import time
 from collections import Counter
 
-from .common import capture, die, normal_spec, run
+from .common import SAFE_OPTS, capture, die, normal_spec, run
 
 FSTAB = "/etc/fstab"
 MARK = "# usbpool pool "
+KEEP_BACKUPS = 4        # newest backups to keep, besides the very first one
 
 
 def entries(path=None):
@@ -48,6 +49,17 @@ def _problems():
     return found
 
 
+def _prune_backups():
+    """Delete usbpool's own old backups. The first one stays: it is the file as it was before usbpool."""
+    folder, name = os.path.split(FSTAB)
+    backups = sorted(n for n in os.listdir(folder) if re.fullmatch(re.escape(name) + r"\.bak-usbpool-\d{8}-\d{6}", n))
+    for n in backups[1:-KEEP_BACKUPS]:
+        try:
+            os.remove(os.path.join(folder, n))
+        except OSError:
+            pass
+
+
 def _write(lines):
     before = _problems()        # e.g. another pool that is unplugged right now: not caused by this change
     backup = f"{FSTAB}.bak-usbpool-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -62,6 +74,7 @@ def _write(lines):
     if new:
         shutil.copy2(backup, FSTAB)
         die("the fstab check failed, so the backup was restored:\n" + "\n".join(f"{w} {t}".strip() for w, t in new))
+    _prune_backups()
     run("systemctl", "daemon-reload", check=False)
 
 
@@ -80,6 +93,25 @@ def add(spec, mnt, fstype, opts, label, timeout_s=10):
               f"{spec}  {mnt}  {fstype}  {opts},nofail,x-systemd.device-timeout={int(timeout_s)}s  0  0\n"]
     _write(lines)
     print(f"Added to fstab: mounts at {mnt} on boot when its drives are present.", flush=True)
+
+
+def add_options(spec, opts):
+    """Add mount options to the pool's line, unless it has them or turns them off. Nothing else is changed."""
+    with open(FSTAB) as f:
+        lines = f.readlines()
+    changed = False
+    for i, line in enumerate(lines):
+        m = re.match(r"(\s*(\S+)\s+\S+\s+\S+\s+)(\S+)(.*)", line, re.S)
+        if not m or normal_spec(m.group(2)) != spec:
+            continue
+        have = m.group(3).split(",")
+        new = [o for o in opts if o not in have and SAFE_OPTS.get(o) not in have]
+        if new:
+            lines[i] = m.group(1) + ",".join(have + new) + m.group(4)
+            changed = True
+    if changed:
+        _write(lines)
+        print(f"Added {', '.join(opts)} to the pool's line in fstab.", flush=True)
 
 
 def remove(spec):

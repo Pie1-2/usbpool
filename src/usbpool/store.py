@@ -7,10 +7,12 @@ name when a known stick goes into a new pool.
 """
 import json
 import os
+import stat
 
 from .config import POOL_FILE, USER_CONF
 
 VERSION = 3
+MAX_POOL_FILE = 1 << 20
 
 
 def _load(path):
@@ -20,6 +22,21 @@ def _load(path):
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def _load_untrusted(path):
+    """Read a file from a pool, which may come from someone else: no links, pipes or huge files."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        try:
+            st = os.fstat(fd)
+            data = json.loads(f.read()) if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_POOL_FILE else None
+        except (OSError, ValueError, RecursionError):
+            return None
+    return data if isinstance(data, dict) else None
 
 
 def fresh():
@@ -135,7 +152,7 @@ class Store:
         path = os.path.join(mnt, POOL_FILE)
         m = self.meta(pool_id)
         before = json.dumps(m, sort_keys=True)
-        pf = _load(path)
+        pf = _load_untrusted(path)
         if pf and pf.get("usbpool") == 2:
             # Local changes not written yet win, but nothing the pool file knows is dropped: right after an
             # import, the local copy has only just noted the drives' slots and knows no names yet.
@@ -151,7 +168,10 @@ class Store:
         if want != pf and writable:
             try:
                 tmp = path + ".tmp"
-                with open(tmp, "w") as f:
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
+                # "x": never write through a link someone put there; it could lead to one of the user's files.
+                with open(tmp, "x") as f:
                     json.dump(want, f, indent=2)
                 os.replace(tmp, path)
             except OSError:

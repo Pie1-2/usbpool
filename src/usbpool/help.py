@@ -157,7 +157,8 @@ G = {
         "and refuses to erase it. Good for backup drives."),
     "replace": ("Replace",
         "Copies everything that belongs on a drive onto a new one while the pool stays usable, then swaps them. "
-        "The new drive must be at least as large."),
+        "The new drive must be at least as large. If a missing drive turns up again after it was replaced, do not "
+        "leave it plugged in: <b>erase</b> it first, because it still carries the pool's id."),
     "add": ("Add drive",
         "Grows the pool with another drive. btrfs uses it right away (optionally rebalancing); mdadm adds it "
         "and reshapes the array, then the filesystem is grown."),

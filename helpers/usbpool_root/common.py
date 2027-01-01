@@ -13,11 +13,17 @@ LABEL_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 KEY_RE = re.compile(r"[A-Za-z0-9_.:+-]{1,160}")
 
 DEFAULTS = {
-    "MOUNT_OPTS_BTRFS": "noatime,compress=zstd:1",
-    "MOUNT_OPTS": "noatime",
+    "MOUNT_OPTS_BTRFS": "noatime,nosuid,nodev,compress=zstd:1",
+    "MOUNT_OPTS": "noatime,nosuid,nodev",
     "PROTECTED": "",
     "ALLOW_LOOP": "no",
 }
+
+
+# A pool can come from someone else's computer. As with any USB drive, programs on it must not get root rights
+# and device files on it must not work. Added to the options in the settings file, which install.sh never
+# rewrites. Option -> what to write in the settings file to do without it.
+SAFE_OPTS = {"nosuid": "suid", "nodev": "dev"}
 
 
 class Abort(Exception):
@@ -37,6 +43,12 @@ def conf_path():
     return CONF
 
 
+def missing_safe_opts(opts):
+    """The SAFE_OPTS that a comma-separated option list neither has nor turns off."""
+    have = opts.split(",")
+    return [o for o, off in SAFE_OPTS.items() if o not in have and off not in have]
+
+
 def load_conf():
     conf = dict(DEFAULTS)
     try:
@@ -51,6 +63,7 @@ def load_conf():
     for k in ("MOUNT_OPTS_BTRFS", "MOUNT_OPTS"):
         if not re.fullmatch(r"[\w=:,.-]+", conf[k]):
             die(f"invalid {k} in {conf_path()}")
+        conf[k] = ",".join([conf[k]] + missing_safe_opts(conf[k]))
     if conf["ALLOW_LOOP"] not in ("yes", "no"):
         die(f"invalid ALLOW_LOOP in {conf_path()}")
     conf["PROTECTED_SET"] = {p for p in conf["PROTECTED"].split() if KEY_RE.fullmatch(p)}

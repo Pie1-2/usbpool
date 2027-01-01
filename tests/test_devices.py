@@ -163,7 +163,7 @@ class Candidate(Base):
 
     def test_create_refuses_before_erasing_anything(self):
         self.disks = {"/dev/sdz": node(), "/dev/sdy": node("sdy")}
-        with mock.patch.object(admin.pools, "scan", return_value=[]):
+        with mock.patch.object(admin.pools, "scan", return_value=[]), mock.patch.object(btrfs, "have", lambda t: True):
             self.refused("not the drive you picked", admin.cmd_create,
                          ["btrfs", "p", "raid1", "raid1", "no", "/dev/sdz@7", "/dev/sdy@1"], CONF)
             self.refused("listed twice", admin.cmd_create,

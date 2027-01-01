@@ -54,6 +54,37 @@ class Store(unittest.TestCase):
         other.sync_file(PID, mnt)
         self.assertEqual(other.drive(PID, "sub-a")["name"], "Pink")
 
+    def test_links_on_a_pool_are_not_followed(self):
+        s = self.new()
+        s.set_drive(PID, "sub-a", "SER1", "Pink", "#e8559b")
+        mnt = os.path.join(self.dir.name, "mnt")
+        os.mkdir(mnt)
+        mine, pool_file = os.path.join(self.dir.name, "mine.txt"), os.path.join(mnt, ".usbpool.json")
+        with open(mine, "w") as f:
+            json.dump({"usbpool": 2, "members": {"x": {"name": "Evil", "color": "#000000"}}}, f)
+        with open(mine) as f:
+            before = f.read()
+        os.symlink(mine, pool_file + ".tmp")
+        os.symlink(mine, pool_file)
+        self.assertTrue(s.sync_file(PID, mnt))
+        with open(mine) as f:
+            self.assertEqual(f.read(), before)                      # neither written ...
+        self.assertNotIn("x", s.meta(PID)["members"])               # ... nor read
+        self.assertFalse(os.path.islink(pool_file))
+        with open(pool_file) as f:
+            self.assertEqual(json.load(f)["members"]["sub-a"]["name"], "Pink")
+        self.assertEqual(os.listdir(mnt), [".usbpool.json"])
+
+    def test_odd_pool_files_do_not_hang_or_crash(self):
+        path = os.path.join(self.dir.name, "f")
+        os.mkfifo(path)
+        self.assertIsNone(store._load_untrusted(path))              # opening it normally would wait forever
+        for content in ("[" * 100000, "\xff", '["a list"]', " " * (store.MAX_POOL_FILE + 1) + "{}"):
+            os.remove(path)
+            with open(path, "w", encoding="latin-1") as f:
+                f.write(content)
+            self.assertIsNone(store._load_untrusted(path))
+
     def test_unknown_format_is_kept(self):
         with open(self.path, "w") as f:
             json.dump({"version": 99, "something": "else"}, f)

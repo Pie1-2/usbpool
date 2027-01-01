@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.1 — 2027-01-01
+
+Fixes for the problems found in an independent test on Debian 13 with simulated USB sticks.
+
+### Safety
+- Pools are mounted with `nosuid,nodev`, like other USB drives. Before, a program on a pool made by someone else
+  could get root rights. This also works with an existing `/etc/usbpool.conf`. For pools that are already in
+  `/etc/fstab`, the app shows **Turn on protection**.
+- The root helper checks everything about a new pool, an added drive or a replacement before it erases any drive.
+  Before, a wrong RAID level, for example, was only refused afterwards. The app itself never sent such a request.
+- A prepared link on a pool can no longer make the app overwrite one of your files when it saves drive names.
+
+### Added
+- A drive that was replaced or removed while it was unplugged, and is plugged in again, is recognised as an old
+  drive of the pool, with a button to erase it.
+- After replacing a drive of a btrfs pool with a larger one, **Use full size** makes the extra space usable.
+
+### Fixed
+- A btrfs pool could not be mounted ("mount failed with exit code 32") while a drive that had been replaced was
+  plugged in again. Mounting at boot can still fail until the old drive is unplugged or erased.
+- The pool list showed a green dot for a pool with a missing drive, unless that pool was selected.
+- An mdadm array that is assembled but not running, for example with only one of its drives connected, can be
+  mounted degraded or destroyed. Before, the app said that none of its drives were connected.
+- Unmounting failed with "still in use by btrfs" in the first seconds after starting a scrub, with the btrfs tools
+  of Ubuntu 24.04. usbpool now stops such a scrub as well.
+- When the password prompt is cancelled, the create wizard opens again with everything still filled in.
+- usbpool keeps only the first and the four newest backups of `/etc/fstab`; `uninstall.sh --purge` removes them all.
+- README: the package list for Debian and Ubuntu was missing `pkexec`.
+
 ## 1.2.0 — 2026-12-19
 
 ### Added
