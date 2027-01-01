@@ -281,6 +281,40 @@ class Fstab(unittest.TestCase):
         self.assertNotIn("usbpool", t)
         self.assertIn("UUID=root", t)
 
+    def test_add_options(self):
+        with open(self.path, "a") as f:
+            f.write("# usbpool pool 'pool'\nUUID=abc  /mnt/pool  btrfs  noatime,nofail,x-systemd.device-timeout=10s  0  0\n"
+                    "UUID=abcd /mnt/x btrfs noatime 0 0\n")
+        before = self.read()
+        fstab.add_options("UUID=abc", ["nosuid", "nodev"])
+        self.assertEqual(self.read(), before.replace("timeout=10s", "timeout=10s,nosuid,nodev"))
+        backups = self.backups()
+        fstab.add_options("UUID=abc", ["nosuid", "nodev"])                      # nothing left to do
+        fstab.add_options("UUID=none", ["nosuid", "nodev"])
+        self.assertEqual(self.backups(), backups)
+        with open(self.path, "w") as f:
+            f.write("UUID=abc /mnt/pool btrfs noatime,suid\n")                   # turned off on purpose
+        fstab.add_options("UUID=abc", ["nosuid", "nodev"])
+        self.assertEqual(self.read(), "UUID=abc /mnt/pool btrfs noatime,suid,nodev\n")
+
+    def backups(self):
+        return sorted(n for n in os.listdir(self.dir.name) if ".bak-" in n)
+
+    def test_old_backups_are_deleted(self):
+        first = "fstab.bak-usbpool-20261207-100000"
+        other = ["fstab.bak-mine", "fstab.bak-usbpool-20261207-100000.txt"]
+        for n in [first, *other] + [f"fstab.bak-usbpool-20261208-10000{i}" for i in range(8)]:
+            with open(os.path.join(self.dir.name, n), "w") as f:
+                f.write(n)
+        fstab.add("UUID=abc", "/mnt/pool", "btrfs", "noatime", "pool")
+        left = self.backups()
+        self.assertEqual([n for n in left if n in other], other)
+        ours = [n for n in left if n not in other]
+        self.assertEqual(len(ours), 1 + fstab.KEEP_BACKUPS)
+        self.assertEqual(ours[:2], [first, "fstab.bak-usbpool-20261208-100005"])
+        with open(os.path.join(self.dir.name, ours[-1])) as f:                  # the one made just now
+            self.assertEqual(f.read(), "UUID=root / btrfs defaults 0 0\n")
+
     def test_rejects_bad_options(self):
         with self.assertRaises(common.Abort):
             fstab.add("UUID=abc", "/mnt/pool x", "btrfs", "noatime", "pool")

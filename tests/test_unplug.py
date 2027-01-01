@@ -152,7 +152,8 @@ class StopActivity(unittest.TestCase):
     def test_mount_forgets_old_drive_names_first(self):
         self.pool["mounted_at"] = None
         self.pool["mountpoint"] = "/mnt/p"
-        with mock.patch.object(mounts, "mount", lambda *a, **k: self.commands.append(("mount",) + a)):
+        with mock.patch.object(mounts, "mount", lambda *a, **k: self.commands.append(("mount",) + a)), \
+                mock.patch.object(btrfs.devices, "nodes_with", return_value=[]):
             btrfs.mount(CONF, self.pool)
         self.assertEqual([c[:4] for c in self.commands],
                          [("btrfs", "device", "scan", "--forget"), ("btrfs", "device", "scan"),
@@ -210,20 +211,24 @@ class Build(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
 
     def build(self, missing=(), plugged=(), errors=None, scrub=None, mounted=True, subs_known=True, events=(),
-              serials=None):
+              serials=None, old=(), sizes=None, options=""):
         present = [s for s in (1, 2, 3) if s not in missing]
         local = {"mounted": mounted, "mnt": "/mnt/TestPool2" if mounted else None, "fs_uuid": PID,
-                 "degraded_mount": bool(missing), "usage": {}, "profiles": {}, "open": mounted,
+                 "degraded_mount": bool(missing), "usage": {}, "profiles": {}, "open": mounted, "options": options,
                  "devinfo": {s: {"errors": (errors or {}).get(s, {}), "missing": s in missing} for s in (1, 2, 3)}}
         devs = [{"slot": s, "size": 1 << 34, "missing": s in missing,
                  "path": None if s in missing else f"/dev/sd{'xyz'[s - 1]}",
                  "sub": self.SUBS[s] if subs_known or s not in missing else None} for s in (1, 2, 3)]
         status = {"found": True, "total_devices": 3, "devices": devs,
-                  "check": {"fields": scrub or {}, "never": not scrub, "raw": ""}}
+                  "check": {"fields": scrub or {}, "never": not scrub, "raw": ""},
+                  "leftovers": [{"path": f"/dev/sd{'ghi'[s - 1]}", "disk": f"/dev/sd{'ghi'[s - 1]}", "seq": "9",
+                                 "slot": s} for s in old]}
         blk = ([lsblk_disk(f"sd{'xyz'[s - 1]}", serial=(serials or {}).get(s)) for s in present]
                + [lsblk_disk(f"sd{'ghi'[s - 1]}") for s in plugged])
         for s in plugged:
             self.udev[f"/dev/sd{'ghi'[s - 1]}"] = {"ID_FS_UUID_SUB": self.SUBS[s]}
+        for d in blk:
+            d["size"] = (sizes or {}).get(d["name"], d["size"])
         detected = system.detect_pools(blk)
         return model.build(PID, self.store, local, status, list(events), blk, detected, True)
 
@@ -249,6 +254,42 @@ class Build(unittest.TestCase):
         text = " ".join(t for _, t, _ in pool["issues"])
         self.assertIn("plugged in again", text)
         self.assertIn("1 drive is missing", text)
+
+    def texts(self, pool):
+        return " ".join(t for _, t, _ in pool["issues"])
+
+    def test_old_drive(self):
+        pool = self.build(plugged=[1], old=[1])
+        self.assertIn(("Erase old drive…", "erase_old"), self.actions(pool))
+        self.assertIn("(/dev/sdg) is an old drive of this pool", self.texts(pool))
+        self.assertEqual((pool["state"], pool["n_present"], len(pool["members"])), (model.WARN, 3, 3))
+        pool = self.build(plugged=[1, 2], old=[1, 2])
+        self.assertIn(("Erase old drives…", "erase_old"), self.actions(pool))
+        self.assertNotIn("old drive", self.texts(self.build(old=[1])))          # unplugged since the last status
+        pool = self.build(missing=[2], plugged=[1], old=[1])                    # not mistaken for the missing one
+        self.assertNotIn("plugged in again", self.texts(pool))
+        self.assertIn("1 drive is missing", self.texts(pool))
+
+    def test_larger_replacement(self):
+        full = ("Use full size", "use_full_size")
+        pool = self.build(sizes={"sdy": 1 << 35})
+        self.assertIn(full, self.actions(pool))
+        self.assertIn("Drive 2 is larger than what the pool uses of it. Using all of it makes room for about 8.0 GiB more",
+                      self.texts(pool))
+        self.assertNotIn(full, self.actions(self.build(sizes={"sdy": (1 << 34) + (1 << 20)})))     # a hair larger
+        self.assertNotIn(full, self.actions(self.build(sizes={"sdy": 1 << 35}, mounted=False)))
+        self.store.set_profiles(PID, {"data": "raid1c3", "metadata": "raid1c3"})
+        self.assertNotIn(full, self.actions(self.build(sizes={"sdy": 1 << 35})))                   # of no use here
+
+    def test_pools_from_before_nosuid(self):
+        fix = ("Turn on protection", "secure")
+        self.assertIn(fix, self.actions(self.build(options="rw,noatime")))
+        self.assertNotIn(fix, self.actions(self.build(options="rw,nosuid,nodev,noatime")))
+        self.assertNotIn(fix, self.actions(self.build(options="", mounted=False)))
+        with mock.patch.object(system, "fstab_opts", return_value=["noatime", "nofail"]):
+            self.assertIn(fix, self.actions(self.build(mounted=False)))
+            with mock.patch.object(system, "read", lambda p, *a: "MOUNT_OPTS_BTRFS=suid,dev"):     # on purpose
+                self.assertNotIn(fix, self.actions(self.build(mounted=False, options="rw")))
 
     def test_all_unplugged(self):
         pool = self.build(missing=[1, 2, 3])
@@ -372,6 +413,26 @@ class PoolFile(unittest.TestCase):
                 self.assertEqual(json.load(f)["members"]["sub-pink"]["name"], "Rose")
 
 
+class InactiveArray(unittest.TestCase):
+    """One drive of an mdadm pool is there: the array is assembled but does not run."""
+
+    def test_its_drive_is_not_called_a_spare(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(system, "usb_info", lambda dev: {}), \
+                mock.patch.object(system, "udev_props", lambda p, **k: {}), mock.patch.object(system, "read", lambda *a: None):
+            s = store.Store(os.path.join(d, "config.json"))
+            s.add_pool(PID, "mdadm", "p")
+            local = {"mounted": False, "mnt": None, "fs_uuid": None, "degraded_mount": False, "usage": None, "open": True,
+                     "array_state": "inactive", "members": {"sdx": {"state": "spare", "errors": 0, "slot": "none"}}}
+            status = {"found": True, "total_devices": 2, "level": "raid1", "devices": [
+                {"slot": 0, "path": None, "size": 0, "missing": True, "sub": None, "state": "missing"},
+                {"slot": 1, "path": "/dev/sdx", "size": 1 << 34, "missing": False, "sub": "b", "state": "Active device 1"}]}
+            blk = [{**lsblk_disk("sdx"), "fstype": "linux_raid_member"}]
+            pool = model.build(PID, s, local, status, [], blk, system.detect_pools(blk), True)
+        self.assertEqual([m["health_text"] for m in pool["members"]], ["Missing", "Present (not mounted)"])
+        self.assertEqual(pool["title"], "Drives missing")
+        self.assertIn(("Mount degraded", "mount_degraded"), [a for _, _, a in pool["issues"]])
+
+
 # ----------------------------------------------------------------------------- main window logic
 
 class Window(types.SimpleNamespace):
@@ -464,6 +525,16 @@ class WindowLogic(unittest.TestCase):
         w = Window(window_pool(mounted=False, mnt=None), answers=[False])
         app.MainWindow.forget_pool(w)
         self.assertFalse(w.forgotten)                                 # answered No
+
+    def test_erase_old_drives(self):
+        old = [{"disk": "/dev/sdg", "seq": "9", "title": "SanDisk (/dev/sdg)"}, {"disk": "/dev/sdh", "seq": None, "title": "B"}]
+        w = Window(window_pool(old_drives=old), answers=[True])
+        app.MainWindow.erase_old(w)
+        self.assertIn("SanDisk (/dev/sdg)", w.asked[0])
+        self.assertEqual(w.steps, [["erase-old", PID, "/dev/sdg@9"], ["erase-old", PID, "/dev/sdh"]])
+        w = Window(window_pool(old_drives=old), answers=[False])
+        app.MainWindow.erase_old(w)
+        self.assertIsNone(w.steps)
 
     def test_remount_then_scrub(self):
         w = Window(window_pool(), answers=[True])

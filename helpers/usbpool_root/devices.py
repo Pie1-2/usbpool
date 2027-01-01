@@ -31,6 +31,16 @@ def lsblk(path=None):
         return []
 
 
+def nodes_with(fstype, uuid):
+    """[(whole drive, block device)] for every connected block device that carries this pool's id."""
+    return [(disk, n) for disk in lsblk() for n in walk(disk) if n.get("fstype") == fstype and n.get("uuid") == uuid]
+
+
+def old_drive(disk, node, slot=None):
+    """A drive that carries a pool's id but is not part of the pool any more, as reported to the GUI."""
+    return {"path": node["path"], "disk": disk["path"], "seq": diskseq(disk["name"]), "slot": slot}
+
+
 def udev_props(path):
     rc, out, _ = capture("udevadm", "info", "-q", "property", "-n", path)
     props = {}
@@ -203,15 +213,20 @@ def pick(arg, conf):
     return disk
 
 
+def require_not_protected(disk, conf):
+    key = drive_key(disk)
+    if key and key in conf["PROTECTED_SET"]:
+        die(f"{disk['path']} is on the protected list (never offered); remove it from PROTECTED in "
+            "/etc/usbpool.conf first")
+
+
 def check_candidate(arg, conf, pool_id=None):
     """Return the lsblk node of a USB drive that is safe to erase into a pool, or abort."""
     disk = pick(arg, conf)
     dev = disk["path"]
     if int(disk.get("size") or 0) < 1 << 30:
         die(f"{dev} is smaller than 1 GiB")
-    key = drive_key(disk)
-    if key and key in conf["PROTECTED_SET"]:
-        die(f"{dev} is on the protected list (never offered); remove it from PROTECTED in /etc/usbpool.conf first")
+    require_not_protected(disk, conf)
     refs = fstab_refs()
     for n in walk(disk):
         mounts = [m for m in (n.get("mountpoints") or []) if m]

@@ -50,7 +50,7 @@ the kernel.
 | Distro        | Command |
 |---------------|---------|
 | Arch, CachyOS | `sudo pacman -S pyside6 btrfs-progs mdadm e2fsprogs xfsprogs udisks2 usbutils` |
-| Debian 13, Ubuntu 24.04+ | `sudo apt install python3-pyside6.qtwidgets btrfs-progs mdadm e2fsprogs xfsprogs udisks2 usbutils` |
+| Debian 13, Ubuntu 24.04+ | `sudo apt install python3-pyside6.qtwidgets pkexec btrfs-progs mdadm e2fsprogs xfsprogs udisks2 usbutils` |
 | Fedora        | `sudo dnf install python3-pyside6 btrfs-progs mdadm e2fsprogs xfsprogs udisks2 usbutils` |
 | openSUSE      | `sudo zypper install python3-PySide6 btrfsprogs mdadm e2fsprogs xfsprogs udisks2 usbutils` |
 
@@ -100,7 +100,9 @@ usbpool can erase drives, so it is careful about which ones:
 - Right-click a drive and choose **Never offer this drive** to protect it permanently, for example your
   backup disk. This is stored as `PROTECTED=` in `/etc/usbpool.conf`.
 - Every `/etc/fstab` change is backed up first, checked with `findmnt --verify`, and rolled back if the change
-  caused an error.
+  caused an error. The very first backup and the four newest are kept.
+- Pools are mounted with `nosuid,nodev`, like other USB drives: a program on a pool that someone else made cannot
+  get root rights. For a pool set up with usbpool 1.2.0 or older, the app offers to turn this on.
 
 **Privileges:**
 - The GUI runs as your user. Two small root-owned helpers do the privileged work through polkit.
@@ -125,6 +127,8 @@ USB storage is much more varied than internal disks. Things that help:
   disappear together if the hub resets. The app tells you when either applies.
 - **Identical sticks** are fine. usbpool tells drives apart by the member UUID the filesystem gives each one,
   not by serial number, which cheap sticks and USB-SATA bridges often duplicate or omit.
+- **A larger replacement** is used only up to the size of the drive it replaced. If the rest is of use to a btrfs
+  pool, the app offers **Use full size** once the replacement has finished.
 - **Hard drives** get a 30 s start-up timeout in fstab instead of 10 s, so they have time to spin up at boot.
 
 ### USB bridge quirks (UAS)
@@ -156,6 +160,10 @@ Replug the drive (or reboot). Its card in usbpool should now show `usb-storage`.
 - **All drives were unplugged while the pool was mounted:** the pool stays mounted with nothing behind it, and
   its drives cannot be used again until it is unmounted. The app shows "Drives unplugged" with **Unmount** (or
   **Remount** once the drives are back). Import also lists such a pool if you had forgotten it.
+- **A drive that was replaced turns up again:** it still carries the pool's id, and after a replacement on btrfs
+  even the same member UUID as the new drive. Linux can then pick the wrong one: mounting at boot fails ("File
+  exists"), or the pool runs with the outdated drive. usbpool itself mounts the right drives, tells you about the
+  old one and offers to erase it (select the pool to see this). Otherwise, unplug it.
 - **The file manager cannot unmount the pool** ("target is busy"): usually a scrub or rebalance is running, or
   a program has a file or folder open on the pool. Use **Unmount** or **Eject** in usbpool instead. It stops a
   running scrub (after asking) and tells you which programs are still using the pool.
@@ -166,7 +174,7 @@ Replug the drive (or reboot). Its card in usbpool should now show `usb-storage`.
 
 ```sh
 sudo ./uninstall.sh          # keeps pools, fstab lines and file-manager rules
-sudo ./uninstall.sh --purge  # also removes those (asks first). Data on the drives is never touched.
+sudo ./uninstall.sh --purge  # also removes those and the fstab backups (asks first). Data on the drives is never touched.
 ```
 
 ## Development

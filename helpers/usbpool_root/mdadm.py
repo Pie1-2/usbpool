@@ -110,9 +110,12 @@ def _pool(uuid, members, md_dev):
     if md_dev:
         rc, out, _ = capture("mdadm", "--detail", md_dev)
         detail = parse_detail(out)
-        level = detail["level"] or level
         raid_devices = detail["raid_devices"] or raid_devices
         label = (detail["name"] or label).split(":")[-1]
+    # An array that is assembled but not running (too few of its drives are there) has no usable member list;
+    # its drives are then described by what is stored on them, as for an array that is not assembled.
+    if detail and detail["members"]:
+        level = detail["level"] or level
         for mem in detail["members"]:
             path = mem["path"]
             size = next((m["size"] for m in members if m["path"] == path), 0)
@@ -153,8 +156,25 @@ def find(pool_id):
     return next((p for p in scan() if p["id"] == pool_id), None)
 
 
+def leftovers(pool):
+    """Connected drives that carry the array's id but are not part of it any more: they were unplugged when
+    they were replaced. Only reported while the array runs with all of its drives; otherwise a drive that is
+    not in the array may just have come back."""
+    if not pool["md_dev"]:
+        return []
+    try:
+        with open(f"/sys/block/{os.path.basename(os.path.realpath(pool['md_dev']))}/md/degraded") as f:
+            if f.read().strip() != "0":
+                return []
+    except OSError:                 # not running
+        return []
+    members = {d["path"] for d in pool["devices"]}
+    return [devices.old_drive(disk, n) for disk, n in devices.nodes_with("linux_raid_member", pool["id"])
+            if n["path"] not in members]
+
+
 def status(pool):
-    res = {"check": None, "layout": None}
+    res = {"check": None, "layout": None, "leftovers": leftovers(pool)}
     if pool["md_dev"]:
         name = os.path.basename(os.path.realpath(pool["md_dev"]))
         base = f"/sys/block/{name}/md"
@@ -227,19 +247,26 @@ def _wait_for(path, seconds=15):
     return False
 
 
-def create(conf, label, opts, disks):
+def check_create(label, opts, count):
+    """Everything that can be wrong with a new pool, checked before its drives are erased."""
     level, fs = opts.get("level"), opts.get("filesystem")
     if level not in LEVELS:
         die("unsupported RAID level")
     if fs not in FILESYSTEMS or not have(FILESYSTEMS[fs]):
         die(f"filesystem {fs!r} is not available (install its tools)")
     check_label(label, fs)
-    if len(disks) < LEVELS[level][0]:
+    if count < LEVELS[level][0]:
         die(f"{level} needs at least {LEVELS[level][0]} drives")
+    if not have("mdadm"):
+        die("mdadm is not installed")
+    if os.path.exists(f"/dev/md/{label}"):
+        die(f"/dev/md/{label} already exists; pick another name")
+
+
+def create(conf, label, opts, disks):
+    level, fs = opts["level"], opts["filesystem"]
     devs = [d["path"] for d in disks]
     md = f"/dev/md/{label}"
-    if os.path.exists(md):
-        die(f"{md} already exists; pick another name")
     args = ["mdadm", "--create", md, "--run", f"--level={level}", f"--raid-devices={len(devs)}",
             "--metadata=1.2", "--bitmap=internal", f"--name={label}", "--homehost=any"]
     if level == "raid10":
@@ -320,6 +347,10 @@ def check_cancel(pool):
     _sysfs(require_running(pool), "sync_action", "idle")
 
 
+def check_add(pool):
+    require_running(pool)
+
+
 def add(conf, pool, disk, grow=False):
     md = require_running(pool)
     run("mdadm", md, "--add", disk["path"])
@@ -340,14 +371,21 @@ def grow_fs(pool):
         die("unknown filesystem")
 
 
+def check_replace(pool, old, disk=None):
+    """The member to replace, or None for a missing one. Checked before the new drive is erased."""
+    require_running(pool)
+    if old == "missing":
+        return None
+    member = next((d for d in pool["devices"] if d["path"] and d["path"] == old and not d["missing"]), None)
+    return member or die("that drive is not a member of the pool")
+
+
 def replace(conf, pool, old, disk):
     md = require_running(pool)
-    if old == "missing":
+    member = check_replace(pool, old)
+    if not member:
         run("mdadm", md, "--add", disk["path"])
         return
-    member = next((d for d in pool["devices"] if d["path"] and d["path"] == old and not d["missing"]), None)
-    if not member:
-        die("that drive is not a member of the pool")
     state = member.get("state") or ""
     if "faulty" in state or "sync" not in state:
         # A failed (or not yet synced) member cannot be copied from: take it out and rebuild onto the new drive.

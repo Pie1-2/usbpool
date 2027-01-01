@@ -17,6 +17,41 @@ OK, WARN, BAD, OFF = "ok", "warn", "bad", "off"
 SEV_RANK = {OFF: 0, OK: 1, WARN: 2, BAD: 3}
 
 
+def quick_status(pool_id, ptype, det, total):
+    """(severity, text) of a pool in the list that is not the selected one, from what can be read without root.
+    det: its entry from detect_pools, or None. total: how many drives it should have, if known."""
+    members = {system.udev_props(n["path"]).get("ID_FS_UUID_SUB") or n["path"]      # an old drive that was replaced
+               for d in (det or {}).get("disks", []) for n in system.walk(d)         # shares this with the new one
+               if n.get("uuid") == pool_id}
+    found = len(members)
+    md = (det or {}).get("md") or {}
+    if ptype == "btrfs":
+        L = system.btrfs_local(pool_id)
+        mounted = L["open"] and system.mounted_target(pool_id)
+        if mounted and L["devinfo"]:
+            gone, expected = system.btrfs_missing(pool_id, L["devinfo"])
+            if gone >= expected:
+                return BAD, "Drives unplugged"
+            if gone:
+                return BAD, f"{gone} of {expected} drives missing"
+            found = expected
+    else:
+        L = system.md_local(md.get("name"))
+        mounted = system.mounted_target(md.get("fs_uuid"))
+        if L["open"] and L["degraded"]:
+            if L["sync_action"] == "recover":
+                return WARN, "Rebuilding"
+            return BAD, f"{L['degraded']} of {L['raid_disks']} drives missing"
+    drives = f"{found} drive{'s' if found != 1 else ''}"
+    if mounted:
+        return OK, f"Mounted · {drives}"
+    if not det:
+        return OFF, "Not connected"
+    if total and found < total:
+        return BAD, f"{total - found} of {total} drives missing"
+    return OFF, f"Not mounted · {drives}"
+
+
 def gather_local(pool_id, pool_type, detected, P):
     """Cheap, unprivileged facts about one pool."""
     det = detected.get(pool_id) or {}
@@ -47,9 +82,10 @@ def gather_local(pool_id, pool_type, detected, P):
     return L
 
 
-def _describe(m, real, disks):
+def _describe(m, real, disks, sizes):
     m["dev"] = os.path.basename(real)
     m["path"] = real
+    m["full_size"] = sizes.get(real)
     d = disks.get(real) or {}
     m["serial"] = d.get("serial")
     m["model"] = system.disk_title(d) if d else ""
@@ -68,6 +104,8 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     for d in blk:
         if d.get("type") in ("disk", "loop"):
             disks[d["path"]] = d
+    dev_sizes = {n["path"]: int(n.get("size") or 0) for d in blk for n in system.walk(d)}
+    old_drives = [x for x in (P or {}).get("leftovers") or [] if x["disk"] in disks]
     members = {}
 
     # ------------------------------------------------------------ members from the helper (root) view
@@ -76,7 +114,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         m = {"key": key, "slot": d.get("slot"), "size": d.get("size"), "used": d.get("used"),
              "missing": d.get("missing"), "sub": d.get("sub"), "md_state": d.get("state")}
         if d.get("path") and not d.get("missing"):
-            _describe(m, os.path.realpath(d["path"]), disks)
+            _describe(m, os.path.realpath(d["path"]), disks, dev_sizes)
         members[key] = m
     # ------------------------------------------------------------ fallback: what lsblk shows
     unmapped = False
@@ -86,7 +124,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         for d in (detected.get(pool_id) or {}).get("disks", []):
             m = {"key": f"b{d['name']}", "slot": None, "size": int(d.get("size") or 0), "used": None,
                  "missing": False}
-            _describe(m, d["path"], disks)
+            _describe(m, d["path"], disks, dev_sizes)
             slot = by_sub.get(m.get("sub"))
             if slot is not None and str(slot).isdigit():
                 m["slot"], m["key"] = int(slot), f"s{slot}"
@@ -106,7 +144,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         for m in members.values():
             h = (lay.get("per_dev") or {}).get(str(m.get("slot")))
             m["holds"] = h
-    else:
+    elif L.get("array_state") != "inactive":        # in an array that does not run, every drive counts as a spare
         live = L.get("members") or {}
         for m in members.values():
             st = live.get(m.get("dev") or "")
@@ -118,7 +156,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
     if (P or {}).get("total_devices"):
         store.meta(pool_id)["total_devices"] = P["total_devices"]
 
-    extra = _plugged_back(ptype, pool_id, store, L, members, detected)
+    extra = _plugged_back(ptype, pool_id, store, L, members, detected, {x["path"] for x in old_drives})
 
     # ------------------------------------------------------------ events, names, health
     our_devs = {m["dev"] for m in members.values() if m.get("dev")}
@@ -148,7 +186,8 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         m["ev_warn"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] == WARN and not o)
         m["ev_earlier"] = sum(1 for e, o in zip(mine, old, strict=True) if e["sev"] in (BAD, WARN) and o)
         m["ev_since"] = since
-        m["health"], m["health_text"] = member_health(ptype, m, L["mounted"] or L.get("open"))
+        m["health"], m["health_text"] = member_health(
+            ptype, m, L["mounted"] or (L.get("open") and L.get("array_state") != "inactive"))
     member_list = sorted(members.values(), key=lambda x: (x.get("slot") is None, x.get("slot") or 0, x["key"]))
     for e in pool_events:
         names = [m["name"] for m in member_list if (m.get("dev") and m["dev"] in e["devs"])
@@ -182,7 +221,7 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
             "activity_kind": None, "stale": stale,
             "check_text": "", "check_running": False, "level": level, "meta_level": meta_level,
             "level_text": level_text, "failures": failures, "events": pool_events, "members": member_list,
-            "layout": None, "writable": None, "n_present": n_present, "n_total": n_total,
+            "layout": None, "writable": None, "n_present": n_present, "n_total": n_total, "old_drives": old_drives,
             "fstab": system.fstab_has(L["fs_uuid"]), "md_open": L.get("open") if ptype == "mdadm" else None,
             "fstype": L.get("fstype") if ptype == "mdadm" else "btrfs"}
     issues = pool["issues"]
@@ -267,6 +306,9 @@ def build(pool_id, store, L, P, events, blk, detected, helpers_ok):
         elif m["health"] == WARN:
             issue(WARN, f"{m['name']}: {m['health_text']}. Check its USB connection (see Kernel events).")
 
+    _old_drives(pool, disks, issue)
+    _unused_size(pool, issue)
+    _root_programs(pool, L, issue)
     _hardware_tips(pool, issue)
     _file_manager(pool, L, issue)
 
@@ -353,10 +395,11 @@ def busy_text(activity):
     return short + (f" · {pct:.0f}%" if pct is not None else "")
 
 
-def _plugged_back(ptype, pool_id, store, L, members, detected):
+def _plugged_back(ptype, pool_id, store, L, members, detected, old=()):
     """Mark missing members of a mounted btrfs pool whose drive is plugged in again (m["back"] = its path).
     btrfs cannot take such a drive back while mounted; the pool has to be mounted again. Returns how many
-    more of the pool's drives are plugged in but could not be matched to a member."""
+    more of the pool's drives are plugged in but could not be matched to a member. old: paths of drives that
+    were replaced or removed; they do not belong to the pool any more."""
     if ptype != "btrfs" or not L["mounted"]:
         return 0
     slots = store.meta(pool_id)["slots"]
@@ -364,7 +407,7 @@ def _plugged_back(ptype, pool_id, store, L, members, detected):
     plugged = {}
     for d in (detected.get(pool_id) or {}).get("disks", []):
         for n in system.walk(d):
-            if n.get("fstype") == "btrfs" and n.get("uuid") == pool_id:
+            if n.get("fstype") == "btrfs" and n.get("uuid") == pool_id and n["path"] not in old:
                 sub = system.udev_props(n["path"]).get("ID_FS_UUID_SUB")
                 if sub and sub not in present:
                     plugged[sub] = n["path"]
@@ -529,6 +572,47 @@ def _md_checks(pool, store, L, P, issue):
     if L["mounted"] and L.get("size") and L.get("usage") and L["size"] > L["usage"]["total"] * 1.08 and act == "idle":
         issue(WARN, f"The array has grown to {human(L['size'])} but the filesystem only uses "
                     f"{human(L['usage']['total'])}.", ("Grow filesystem", "grow_fs"))
+
+
+def _old_drives(pool, disks, issue):
+    for x in pool["old_drives"]:
+        x["title"] = f"{system.disk_title(disks[x['disk']])} ({x['disk']})"
+    if not pool["old_drives"]:
+        return
+    one = len(pool["old_drives"]) == 1
+    text = (f"{_join([x['title'] for x in pool['old_drives']])} {'is an old drive' if one else 'are old drives'} of "
+            f"this pool: {'it was' if one else 'they were'} replaced or removed, but still "
+            f"{'carries' if one else 'carry'} the pool's id. ")
+    button = ("Erase old drive…" if one else "Erase old drives…", "erase_old")
+    if pool["type"] == "btrfs":
+        issue(WARN, text + f"Linux can confuse {'it' if one else 'them'} with the pool's own drives and then fail to "
+                           "mount the pool at boot, or mount it with outdated data. Unplug or erase "
+                           f"{'it' if one else 'them'}.", button)
+    else:
+        issue(OFF, text + f"Erase {'it' if one else 'them'} to use {'it' if one else 'them'} for something else.", button)
+
+
+def _unused_size(pool, issue):
+    """btrfs uses a larger replacement only up to the size of the drive it replaced, until it is told to grow."""
+    if pool["type"] != "btrfs" or not pool["mounted"] or pool["stale"] or pool["activity"]:
+        return
+    present = [m for m in pool["members"] if not m.get("missing") and m.get("size")]
+    larger = [m for m in present if (m.get("full_size") or 0) > m["size"] * 1.01]
+    now = backends.usable("btrfs", pool["level"], [m["size"] for m in present])
+    then = backends.usable("btrfs", pool["level"], [max(m["size"], m.get("full_size") or 0) for m in present])
+    if larger and then > now:
+        issue(WARN, f"{_join([m['name'] for m in larger])} {'is' if len(larger) == 1 else 'are'} larger than what the "
+                    f"pool uses of {'it' if len(larger) == 1 else 'them'}. Using all of it makes room for about "
+                    f"{human(then - now)} more.", ("Use full size", "use_full_size"))
+
+
+def _root_programs(pool, L, issue):
+    fstab = system.fstab_opts(pool["fs_uuid"])
+    live = L["options"].split(",") if L["mounted"] and L.get("options") and not pool["stale"] else None
+    if any(opts is not None and system.missing_safe_opts(opts, pool["type"]) for opts in (fstab, live)):
+        issue(WARN, "Programs on this pool could get root rights, for example if the pool was made by someone else. "
+                    "Pools set up with usbpool 1.2.0 or older lack the protection that other USB drives have "
+                    "(nosuid, nodev).", ("Turn on protection", "secure"))
 
 
 def _hardware_tips(pool, issue):

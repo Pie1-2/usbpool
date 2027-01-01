@@ -17,10 +17,13 @@ Every argument is validated here, independently of the GUI.
   check-start ID | repair-start ID | check-cancel ID
   balance ID soft DATA META | balance ID full | balance ID cancel      (btrfs)
   reset-stats ID                                                       (btrfs)
+  use-full-size ID           (after replacing a drive with a larger one) (btrfs)
   grow-fs ID                                                           (mdadm)
   add ID DEV [--grow]
   replace ID OLD DEV          (OLD: btrfs drive slot number, or mdadm member path / 'missing')
   remove-missing ID
+  erase-old ID DEV             (a drive that was replaced or removed while unplugged, and is back)
+  secure ID                    (add nosuid,nodev to the fstab line and the mount of a pool set up before 1.2.1)
   power-off DEV...                             (unused USB drives, e.g. after destroying their pool)
   protect KEY | unprotect KEY                  (never offer a drive, by its udev ID_SERIAL)
 
@@ -32,7 +35,8 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from usbpool_root import btrfs, devices, fstab, mdadm, mounts, pools, udev  # noqa: E402
-from usbpool_root.common import KEY_RE, Abort, check_uuid, chown_to_user, die, load_conf, set_conf_key  # noqa: E402
+from usbpool_root.common import (KEY_RE, SAFE_OPTS, Abort, check_uuid, chown_to_user, die, load_conf,  # noqa: E402
+                                 set_conf_key)
 
 
 def fstab_timeout(pool):
@@ -45,8 +49,24 @@ def fstab_timeout(pool):
 
 def do_fstab_add(mod, pool, conf):
     spec, fstype = mod.fstab_spec(pool)
-    opts = conf["MOUNT_OPTS_BTRFS"] if mod is btrfs else conf["MOUNT_OPTS"]
-    fstab.add(spec, mounts.boot_mountpoint(pool), fstype, opts, pool["label"], fstab_timeout(pool))
+    fstab.add(spec, mounts.boot_mountpoint(pool), fstype, mod.mount_opts(conf), pool["label"], fstab_timeout(pool))
+
+
+def cmd_secure(mod, pool, conf):
+    wanted = [o for o in SAFE_OPTS if o in mod.mount_opts(conf).split(",")]     # unless turned off in the settings
+    if wanted and pool["fs_uuid"]:
+        fstab.add_options(f"UUID={pool['fs_uuid']}", wanted)
+        mounts.add_options(pool["fs_uuid"], wanted)
+
+
+def cmd_erase_old(mod, pool, arg, conf):
+    disk = devices.pick(arg, conf)
+    devices.require_not_protected(disk, conf)
+    paths = [x["path"] for x in mod.leftovers(pool) if x["disk"] == disk["path"]]
+    if not paths:
+        die(f"{disk['path']} is not an old drive of this pool; nothing was erased")
+    devices.wipe_members(paths, conf)
+    print(f"{', '.join(paths)} does not belong to the pool any more and can be used again.", flush=True)
 
 
 def cmd_create(args, conf):
@@ -57,6 +77,9 @@ def cmd_create(args, conf):
         die("unknown pool type")
     if want_fstab not in ("yes", "no"):
         die("fstab flag must be yes or no")
+    mod = pools.BACKENDS[kind]
+    opts = {"data": o1, "metadata": o2} if kind == "btrfs" else {"level": o1, "filesystem": o2}
+    mod.check_create(label, opts, len(devs))        # before erasing anything
     for p in pools.scan(conf):
         if p["label"] == label:
             die(f"a pool or filesystem named '{label}' already exists; pick another name")
@@ -65,8 +88,6 @@ def cmd_create(args, conf):
         die("a drive was listed twice")
     for disk in disks:
         devices.wipe(disk)
-    mod = pools.BACKENDS[kind]
-    opts = {"data": o1, "metadata": o2} if kind == "btrfs" else {"level": o1, "filesystem": o2}
     pool_id, mnt = mod.create(conf, label, opts, disks)
     mod2, pool = pools.find(pool_id, conf)
     if want_fstab == "yes":
@@ -231,17 +252,26 @@ def main():
         btrfs.balance(pool, rest[0], *rest[1:3])
     elif cmd == "reset-stats" and mod is btrfs and not rest:
         btrfs.reset_stats(pool)
+    elif cmd == "use-full-size" and mod is btrfs and not rest:
+        mod.require_idle(pool)
+        btrfs.use_full_size(pool)
+    elif cmd == "erase-old" and len(rest) == 1:
+        cmd_erase_old(mod, pool, rest[0], conf)
+    elif cmd == "secure" and not rest:
+        cmd_secure(mod, pool, conf)
     elif cmd == "grow-fs" and mod is mdadm and not rest:
         mod.require_idle(pool)
         mdadm.grow_fs(pool)
     elif cmd == "add" and len(rest) in (1, 2) and (len(rest) == 1 or rest[1] == "--grow"):
         mod.require_idle(pool)              # before erasing anything
+        mod.check_add(pool)
         disk = devices.check_candidate(rest[0], conf, pool_id=pool_id)
         devices.wipe(disk)
         mod.add(conf, pool, disk, grow=len(rest) == 2)
     elif cmd == "replace" and len(rest) == 2:
         mod.require_idle(pool)              # before erasing anything
         disk = devices.check_candidate(rest[1], conf, pool_id=pool_id)
+        mod.check_replace(pool, rest[0], disk)
         devices.wipe(disk)
         mod.replace(conf, pool, rest[0], disk)
     elif cmd == "remove-missing" and not rest:

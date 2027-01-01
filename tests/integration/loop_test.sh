@@ -17,8 +17,8 @@ SUITES=" ${*:-btrfs mdadm} "
 log()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() { printf '\033[31mFAIL: %s\033[0m\n' "$*"; exit 1; }
 # Loop devices are found again by their backing file, so cleanup also works after a crash or Ctrl-C.
-loopdev() {
-  local img="$WORK/img$1"; truncate -s 1200M "$img"
+loopdev() {              # loopdev NUMBER [SIZE]: a new drive, or the same one again after unplugging it
+  local img="$WORK/img$1"; [[ -e $img ]] || truncate -s "${2:-1200M}" "$img"
   losetup -f --show "$img"
 }
 test_loops() { losetup -l -n -O NAME,BACK-FILE | awk '$2 ~ "^/var/tmp/usbpool-test\\." {print $1}'; }
@@ -47,6 +47,8 @@ admin()  { echo "\$ usbpool-admin $*"; "$ADMIN" "$@" 2>&1 | tee "$WORK/last.out"
 status() { "$STATUS" pool "$1"; }
 field()  { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {}, {'d': d}))" "$1"; }
 pool_id() { sed -n 's/^POOL_ID=//p' "$WORK/last.out"; }
+old_drives() { status "$1" | field '" ".join(x["path"] for x in d["leftovers"])'; }
+protected_mount() { findmnt -n -o OPTIONS --mountpoint "$1" | grep nosuid | grep -c nodev || true; }
 mnt_of()  { status "$1" | field 'd["mounted_at"]'; }
 
 cleanup() {
@@ -81,6 +83,21 @@ if [[ $SUITES == *" btrfs "* ]]; then
   [[ $(status "$ID" | field 'len(d["devices"])') == 2 ]] || fail "expected 2 devices"
   M=$(mnt_of "$ID"); [[ -d $M ]] || fail "not mounted"
   head -c 50M /dev/urandom > "$M/data.bin"; SUM=$(sha256sum < "$M/data.bin"); sync
+
+  log "btrfs: programs on a pool get no root rights"
+  [[ $(protected_mount "$M") == 1 ]] || fail "mounted without nosuid,nodev"
+  mount -o remount,suid,dev "$M"                  # like a pool mounted by usbpool 1.2.0
+  [[ $(protected_mount "$M") == 0 ]] || fail "could not prepare the test"
+  admin secure "$ID"
+  [[ $(protected_mount "$M") == 1 ]] || fail "secure did not add nosuid,nodev"
+
+  log "a pool that cannot be created is refused before its drives are erased"
+  mkfs.ext4 -q -F "$C"
+  for bad in "mdadm t_bad raid7 ext4" "mdadm t_bad raid5 ext4" "btrfs t_bad raid7 raid1" "btrfs t_bad raid1 raid1c3"; do
+    # shellcheck disable=SC2086
+    if "$ADMIN" create $bad no "$C" "$D" 2>/dev/null; then fail "created: $bad"; fi
+  done
+  [[ $(blkid -p -s TYPE -o value "$C") == ext4 ]] || fail "the drive was erased although nothing was created"
 
   log "btrfs: refuses a drive that is already in the pool"
   if "$ADMIN" add "$ID" "$A" 2>/dev/null; then fail "added a member twice"; fi
@@ -151,6 +168,36 @@ if [[ $SUITES == *" btrfs "* ]]; then
   kill "$HOLD"; wait "$HOLD" 2>/dev/null || true
   [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
 
+  log "btrfs: a drive that was replaced while unplugged is back"
+  admin umount "$ID"
+  losetup -d "$D"; btrfs device scan --forget
+  admin mount-degraded "$ID"
+  J=$(loopdev 10 2400M)
+  if "$ADMIN" replace "$ID" 7 "$J" 2>/dev/null; then fail "replaced a drive that does not exist"; fi
+  admin replace "$ID" 2 "$J"
+  for _ in $(seq 120); do [[ $(btrfs replace status -1 "$M") == *finished* ]] && break; sleep 1; done
+  [[ -z $(old_drives "$ID") ]] || fail "a current drive is called old"
+  D=$(loopdev 4); udevadm settle
+  [[ $(old_drives "$ID") == "$D" ]] || fail "the old drive is not recognised while mounted"
+  admin umount "$ID"
+  [[ $(old_drives "$ID") == "$D" ]] || fail "the old drive is not recognised while unmounted"
+  admin mount "$ID"; M=$(mnt_of "$ID")
+  [[ $(status "$ID" | field '[x["path"] for x in d["devices"] if x["slot"] == 2]') == "['$J']" ]] || fail "the old drive is used"
+  [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
+
+  log "btrfs: use all of a larger replacement"
+  slot2() { status "$ID" | field 'next(x["size"] for x in d["devices"] if x["slot"] == 2) >> 20'; }
+  [[ $(slot2) == 1200 ]] || fail "expected the replacement to use 1200 MiB, not $(slot2)"
+  admin use-full-size "$ID"
+  [[ $(slot2) == 2400 ]] || fail "expected the replacement to use 2400 MiB, not $(slot2)"
+
+  log "btrfs: erase only the old drive"
+  if "$ADMIN" erase-old "$ID" "$J" 2>/dev/null; then fail "erased a current drive"; fi
+  admin erase-old "$ID" "$D"
+  [[ -z $(blkid -p -s TYPE -o value "$D") ]] || fail "the old drive was not erased"
+  [[ -z $(old_drives "$ID") ]] || fail "the old drive is still listed"
+  [[ $(sha256sum < "$M/data.bin") == "$SUM" ]] || fail "data changed"
+
   log "btrfs: file-manager rule"
   SUB=$(status "$ID" | field 'd["devices"][0]["sub"]')
   admin merge "$ID" "$SUB"
@@ -176,6 +223,8 @@ if [[ $SUITES == *" mdadm "* ]]; then
   M=$(mnt_of "$ID"); [[ -d $M ]] || fail "not mounted"
   head -c 50M /dev/urandom > "$M/data.bin"; SUM=$(sha256sum < "$M/data.bin"); sync
 
+  [[ $(protected_mount "$M") == 1 ]] || fail "mounted without nosuid,nodev"
+
   log "mdadm: check"
   admin check-start "$ID"; wait_idle_md "$MD"
   [[ $(cat "/sys/block/$(basename "$(realpath "$MD")")/md/mismatch_cnt") == 0 ]] || fail "mismatches after check"
@@ -185,6 +234,13 @@ if [[ $SUITES == *" mdadm "* ]]; then
   admin replace "$ID" "$F" "$H"
   wait_idle_md "$MD"
   [[ $(status "$ID" | field 'd["some_missing"]') == False ]] || fail "still degraded after replace"
+
+  log "mdadm: erase the drive that was replaced"
+  udevadm settle
+  [[ $(old_drives "$ID") == "$F" ]] || fail "the old drive is not recognised"
+  if "$ADMIN" erase-old "$ID" "$H" 2>/dev/null; then fail "erased a current drive"; fi
+  admin erase-old "$ID" "$F"
+  if mdadm --examine "$F" >/dev/null 2>&1; then fail "the old drive was not erased"; fi
 
   log "mdadm: stop and assemble again"
   admin umount "$ID"
@@ -198,7 +254,16 @@ if [[ $SUITES == *" mdadm "* ]]; then
   admin grow-fs "$ID"
   [[ $(status "$ID" | field 'd["total_devices"]') == 4 ]] || fail "array did not grow"
 
-  log "mdadm: destroy"
+  log "mdadm: destroy while a drive is missing"
+  admin umount "$ID"
+  losetup -d "$G"
   admin destroy "$ID" t_md
   if mdadm --examine "$E" >/dev/null 2>&1; then fail "superblock still present"; fi
+
+  log "mdadm: destroy what is left on the missing drive when it is back"
+  G=$(loopdev 7); udevadm settle
+  mdadm --incremental "$G" || true                # as udev does for a USB drive: assembled, but it cannot run
+  [[ $(status "$ID" | field '[x["path"] for x in d["devices"] if not x["missing"]]') == "['$G']" ]] || fail "drive not found"
+  admin destroy "$ID" t_md
+  if mdadm --examine "$G" >/dev/null 2>&1; then fail "superblock still present"; fi
 fi

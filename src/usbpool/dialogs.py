@@ -530,14 +530,22 @@ class SummaryPage(QWizardPage):
         self.confirm = QLineEdit()
         v.addWidget(self.confirm_lbl)
         v.addWidget(self.confirm)
+        self.cancelled = wrap(orange("The admin password was not confirmed, so nothing was erased or created. Your "
+                                     "choices are still here: try again, go back to change them, or cancel."))
+        self.cancelled.hide()
+        v.addWidget(self.cancelled)
         v.addStretch()
         self.confirm.textChanged.connect(lambda: self.completeChanged.emit())
+
+    def show_cancelled(self):
+        self.cancelled.show()
 
     def needs_typing(self):
         return any(c["content"] for c in self.wiz.drives())
 
     def initializePage(self):
         w = self.wiz
+        self.cancelled.hide()
         ptype, lvl = w.pool_type(), w.level()
         info = backends.levels(ptype)[lvl]
         sel = w.drives()
@@ -653,7 +661,7 @@ class AddDialog(QDialog):
 class ReplaceDialog(QDialog):
     def __init__(self, parent, store, pool, member, protect=None):
         super().__init__(parent)
-        self.member = member
+        self.member, self.pool = member, pool
         self.setWindowTitle(f"Replace {member['name']}")
         self.resize(760, 560)
         v = QVBoxLayout(self)
@@ -682,7 +690,14 @@ class ReplaceDialog(QDialog):
         c = self.picker.selected()
         need = int(self.member.get("size") or 0)
         big = bool(c) and c["size"] >= need
-        self.note.setText(red("This drive is smaller than the one it would replace.") if c and not big else "")
+        note = ""
+        if c and not big:
+            note = red("This drive is smaller than the one it would replace.")
+        elif c and need and c["size"] > need * 1.01:
+            note = (f"This drive is larger. The pool uses {human(need)} of it at first. "
+                    + ("If the rest is of use to the pool, a “Use full size” button appears after the replacement."
+                       if self.pool["type"] == "btrfs" else "mdadm uses the same amount of space on every drive."))
+        self.note.setText(note)
         self.cb.confirm.setEnabled(big)
         if not big:
             self.cb.confirm.setChecked(False)

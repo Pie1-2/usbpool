@@ -449,15 +449,6 @@ class MainWindow(QMainWindow):
         self.render()
 
     # ------------------------------------------------------------------ rendering
-    def quick_status(self, pid):
-        e = self.detected.get(pid)
-        if not e:
-            return OFF, "Not connected"
-        fs_uuid = pid if e["type"] == "btrfs" else (e.get("md") or {}).get("fs_uuid")
-        if system.mounted_target(fs_uuid):
-            return OK, f"Mounted · {len(e['disks'])} drives"
-        return OFF, f"Not mounted · {len(e['disks'])} drives"
-
     def render_sidebar(self):
         pools = self.store.pools()
         self.pool_list.blockSignals(True)
@@ -473,7 +464,8 @@ class MainWindow(QMainWindow):
             if pid == self.pid and self.pool:
                 sev, text = self.pool["state"], self.pool.get("busy_text") or self.pool["title"]
             else:
-                sev, text = self.quick_status(pid)
+                sev, text = model.quick_status(pid, self.store.type(pid), self.detected.get(pid),
+                                               self.store.meta(pid).get("total_devices"))
             it.setText(f"{self.store.label(pid)}\n{self.store.type(pid)} · {text}")
             it.setIcon(dot_icon(SEV_COLOR[sev]))
             it.setToolTip(f"{self.store.type(pid)} pool {pid}")
@@ -696,7 +688,8 @@ class MainWindow(QMainWindow):
     def log_line(self, text):
         self.log.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {text}")
 
-    def admin(self, args, desc, on_success=None):
+    def admin(self, args, desc, on_success=None, on_cancel=None):
+        """Run the root helper. on_cancel: called if it was not allowed to start, e.g. no password was given."""
         if self.admin_proc is not None:
             QMessageBox.information(self, "Busy", "Another action is still running.")
             return
@@ -705,7 +698,7 @@ class MainWindow(QMainWindow):
         p = QProcess(self)
         p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         p.readyReadStandardOutput.connect(lambda: self.admin_read(p))
-        p.finished.connect(lambda code, _st: self.admin_done(p, code, desc, on_success))
+        p.finished.connect(lambda code, _st: self.admin_done(p, code, desc, on_success, on_cancel))
         self.admin_proc = p
         p.start("pkexec", [ADMIN_HELPER] + args)
         self.render()
@@ -720,7 +713,7 @@ class MainWindow(QMainWindow):
                 self.admin_out.append(ln)
                 self.log_line(ln)
 
-    def admin_done(self, p, code, desc, on_success):
+    def admin_done(self, p, code, desc, on_success, on_cancel=None):
         self.admin_read(p)
         out = "\n".join(self.admin_out)
         self.admin_proc = None
@@ -731,6 +724,8 @@ class MainWindow(QMainWindow):
                 on_success(out)
         elif code in (126, 127):
             self.log_line(f"{desc}: cancelled (not authorized).")
+            if on_cancel:
+                QTimer.singleShot(0, on_cancel)
         else:
             self.log_line(f"{desc}: FAILED (exit {code}).")
             err = next((ln for ln in reversed(self.admin_out) if ln.startswith("ERROR")), "")
@@ -762,7 +757,8 @@ class MainWindow(QMainWindow):
         {"soft_balance": self.soft_balance, "check": lambda: self.start_check(False),
          "repair": lambda: self.start_check(True), "take_ownership": self.take_ownership,
          "fix_merge": self.fix_merge, "grow_fs": self.grow_fs, "mount_degraded": self.mount_degraded,
-         "remount": self.remount, "umount": self.toggle_mount, "reset_stats": self.reset_stats}[key]()
+         "remount": self.remount, "umount": self.toggle_mount, "reset_stats": self.reset_stats,
+         "erase_old": self.erase_old, "use_full_size": self.use_full_size, "secure": self.secure}[key]()
 
     def toggle_mount(self):
         pid, label = self.pid, self.store.label(self.pid)
@@ -846,6 +842,22 @@ class MainWindow(QMainWindow):
 
     def grow_fs(self):
         self.admin(["grow-fs", self.pid], "Growing the filesystem")
+
+    def use_full_size(self):
+        self.admin(["use-full-size", self.pid], "Using the full size of every drive")
+
+    def secure(self):
+        self.admin(["secure", self.pid], "Turning on nosuid and nodev")
+
+    def erase_old(self):
+        pid, old = self.pid, self.pool["old_drives"]
+        drives = "\n".join(f"    {x['title']}" for x in old)
+        if self.confirm("Erase old drive" + ("s" if len(old) > 1 else ""),
+                        f"Erase what is left of “{self.pool['label']}” on:\n\n{drives}\n\n"
+                        "The pool itself is not touched; it does not use this any more. The drive can then be used "
+                        "for something else, also for a pool."):
+            self.run_steps([(["erase-old", pid, f"{x['disk']}@{x['seq'] or ''}".rstrip("@")],
+                             f"Erasing the old drive {x['disk']}") for x in old])
 
     def remove_missing(self):
         if self.confirm("Remove missing drives", "Shrink the pool so it no longer expects the missing drive(s)?\n\n"
@@ -1057,7 +1069,9 @@ class MainWindow(QMainWindow):
         if not self.helpers_ok:
             QMessageBox.information(self, "Create pool", "Install the helper tools first (sudo ./install.sh).")
             return
-        wiz = dialogs.CreateWizard(self, self.store, protect=self.protect)
+        self.run_create_wizard(dialogs.CreateWizard(self, self.store, protect=self.protect))
+
+    def run_create_wizard(self, wiz):
         if wiz.exec() != QDialog.DialogCode.Accepted:
             return
         sel = wiz.drives()
@@ -1102,7 +1116,12 @@ class MainWindow(QMainWindow):
                 if ptype == "mdadm" or first_sub:
                     self.admin(margs, "Showing the pool as one drive in file managers")
 
-        self.admin(args, f"Creating {ptype} pool “{label}” from {len(sel)} drives", on_success=created)
+        def cancelled():
+            wiz.p_sum.show_cancelled()
+            self.run_create_wizard(wiz)             # with everything still filled in
+
+        self.admin(args, f"Creating {ptype} pool “{label}” from {len(sel)} drives", on_success=created,
+                   on_cancel=cancelled)
 
     def import_pool(self):
         dlg = dialogs.ImportDialog(self, self.store, self.helpers_ok)
